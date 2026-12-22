@@ -355,26 +355,21 @@ fn collect_helpers<'a>(
 fn interpolation_like_words(source: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     let bytes = source.as_bytes();
     let mut cursor = 0;
-    let mut allow_balanced_markers = true;
+    let mut markers = source.match_indices("${").map(|(offset, _)| offset).peekable();
     // HTML splits class tokens on ASCII whitespace only.
     let is_whitespace = |byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c);
     std::iter::from_fn(move || {
-        let marker = cursor + source[cursor..].find("${")?;
+        let marker = markers.find(|&marker| marker >= cursor)?;
         let start = bytes[cursor..marker]
             .iter()
             .rposition(|&byte| is_whitespace(byte))
             .map_or(cursor, |space| cursor + space + 1);
-        let marker_end = if allow_balanced_markers {
-            if let Some(close) = braced_expression_end(bytes, marker + 1) {
-                close + 1
-            } else {
-                // Do not repeatedly scan the tail for a close after an unmatched marker.
-                allow_balanced_markers = false;
-                marker + 2
-            }
-        } else {
-            marker + 2
-        };
+        // Treat a new marker as a recovery boundary. In quoted markup these are
+        // literal characters, not executable nested interpolations; one malformed
+        // word must not consume later classes or prevent recovery at the next marker.
+        let limit = markers.peek().copied().unwrap_or(bytes.len());
+        let marker_end =
+            braced_expression_end(&bytes[..limit], marker + 1).map_or(marker + 2, |end| end + 1);
         let end = skip_while(bytes, marker_end, |byte| !is_whitespace(byte));
         cursor = end;
         Some(start..end)
@@ -1016,6 +1011,12 @@ mod tests {
                 assert_eq!(&source[span.start() as usize..span.end() as usize], candidate.raw());
             }
         }
+    }
+
+    #[test]
+    fn malformed_literal_marker_recovers_at_next_marker() {
+        let source = r#"<div class="flex ${unmatched grid ${p-6 + p-8} p-4" />"#;
+        assert_eq!(raws(source), ["flex", "grid", "p-4"]);
     }
 
     #[test]
