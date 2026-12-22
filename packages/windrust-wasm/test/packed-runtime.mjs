@@ -29,6 +29,26 @@ try {
   assert.equal(compiler.removeSource("src/app.html"), true);
   assert.equal(compiler.build().css, "");
 
+  const encodedHtml = '<div title="café" class="p&#45;4&Tab;hover&colon;bg-red-500">';
+  const encodedCandidates = parity.extractCandidates(encodedHtml, "src/encoded.html");
+  const encodedBytes = new TextEncoder().encode(encodedHtml);
+  assert.deepEqual(encodedCandidates.map(candidate => candidate.raw), ["p&#45;4", "hover&colon;bg-red-500"]);
+  for (const candidate of encodedCandidates) {
+    assert.equal(candidate.htmlAttribute, true);
+    assert.equal(new TextDecoder().decode(encodedBytes.slice(candidate.start, candidate.end)), candidate.raw);
+  }
+  // The facade forwards the optional marker from extraction to the verifier.
+  normalized.updateSource("src/encoded.html", encodedHtml, "src/encoded.html");
+  const encodedOutput = normalized.build();
+  assert.deepEqual(encodedOutput.diagnostics, []);
+  assert.match(encodedOutput.css, /\.p-4\{padding:1rem;\}/);
+  assert.ok(encodedOutput.css.includes("hover\\:bg-red-500"), encodedOutput.css);
+  assert.throws(() => parity.updateSourceWithCandidates(
+    "src/encoded.html", encodedHtml, "src/encoded.html",
+    [{ ...encodedCandidates[0], raw: "p-4" }]
+  ), /does not match source span/);
+  normalized.removeSource("src/encoded.html");
+
   const extracted = parity.extractCandidates('<div className="p-4" />', "src/app.tsx");
   assert.equal(extracted[0]?.raw, "p-4");
   assert.equal(extracted[0]?.extractionMode, "ast");
