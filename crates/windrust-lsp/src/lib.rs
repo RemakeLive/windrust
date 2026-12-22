@@ -185,16 +185,21 @@ impl ServerState {
         if !Arc::ptr_eq(&document.lifetime, lifetime) {
             return false;
         }
+        document.preparing = false;
         if let Some((root, workspace)) = implicit {
-            if self.workspaces.len() == self.implicit_roots.len()
-                && !self.workspaces.contains_key(&root)
-            {
+            if self.can_add_implicit_root(&root) {
                 self.implicit_roots.insert(root.clone());
                 self.workspaces.insert(root, workspace);
             }
         }
-        document.preparing = false;
         true
+    }
+
+    fn can_add_implicit_root(&self, root: &Path) -> bool {
+        !self.workspaces.contains_key(root)
+            && !self.workspaces.keys().any(|registered| {
+                !self.implicit_roots.contains(registered) && root.starts_with(registered)
+            })
     }
 
     fn diagnostic_job(&mut self, uri: &Url) -> Option<CompileJob> {
@@ -292,10 +297,19 @@ impl Backend {
         })
     }
 
-    async fn refresh_unwatched_configs(&self) {
+    async fn refresh_unwatched_configs(&self, throttled: bool) {
         let watching = self.watching_config.load(Ordering::Relaxed);
         let snapshots = {
             let mut state = self.lock_state();
+            // Reserve the poll while holding the state lock so simultaneous editor
+            // requests cannot all observe the same expired interval.
+            if throttled
+                && state
+                    .last_config_poll
+                    .is_some_and(|last| last.elapsed() < Duration::from_millis(250))
+            {
+                return;
+            }
             let snapshots = state
                 .workspaces
                 .iter()
@@ -334,13 +348,7 @@ impl Backend {
     }
 
     async fn refresh_editor_configs(&self) {
-        let due = self
-            .lock_state()
-            .last_config_poll
-            .is_none_or(|last| last.elapsed() >= Duration::from_millis(250));
-        if due {
-            self.refresh_unwatched_configs().await;
-        }
+        self.refresh_unwatched_configs(true).await;
     }
 
     async fn prepare_implicit_workspace(&self, uri: &Url) -> Option<(PathBuf, WorkspaceState)> {
@@ -348,9 +356,7 @@ impl Backend {
         let root = path.parent()?.to_path_buf();
         {
             let state = self.lock_state();
-            if state.workspaces.len() != state.implicit_roots.len()
-                || state.workspaces.contains_key(&root)
-            {
+            if !state.can_add_implicit_root(&root) {
                 return None;
             }
         }
@@ -378,7 +384,7 @@ impl Backend {
                 let _publication = self.publication.lock().await;
                 self.lock_state().begin_open(uri.clone(), content, version)
             };
-            self.refresh_unwatched_configs().await;
+            self.refresh_unwatched_configs(false).await;
             let implicit = self.prepare_implicit_workspace(&uri).await;
             let _publication = self.publication.lock().await;
             self.lock_state().finish_open(&uri, &lifetime, implicit)
@@ -592,7 +598,7 @@ impl LanguageServer for Backend {
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
-        self.refresh_unwatched_configs().await;
+        self.refresh_editor_configs().await;
         let Some(change) = params.content_changes.into_iter().last() else {
             return;
         };
@@ -648,10 +654,13 @@ impl LanguageServer for Backend {
         let snapshot = self.lock_state().query_snapshot(&uri);
         let Some((source, compiler)) = snapshot else { return Ok(None) };
         let Some(word) = word_at_position(&source, position) else { return Ok(None) };
+        let Some(class_list) = class_list_for_document(&uri, &source, position) else {
+            return Ok(None);
+        };
         let Some(info) = compiler.hover(&word) else { return Ok(None) };
-        let class_list_css = class_list_for_document(&uri, &source, position)
-            .filter(|class_list| class_list.split_whitespace().nth(1).is_some())
-            .and_then(|class_list| compiler.preview_class_list(&class_list).ok())
+        let class_list_css = (class_list.split_whitespace().nth(1).is_some())
+            .then(|| compiler.preview_class_list(&class_list).ok())
+            .flatten()
             .map(|output| output.css().to_owned())
             .filter(|css| !css.is_empty());
         let mut content = format!("{}\n\n`{}`", info.description, info.candidate);
@@ -1313,8 +1322,10 @@ mod tests {
     };
     use tower_lsp::{
         lsp_types::{
-            DidCloseTextDocumentParams, DidOpenTextDocumentParams, NumberOrString, Position,
-            TextDocumentIdentifier, TextDocumentItem, Url,
+            DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+            HoverParams, InitializeParams, NumberOrString, Position,
+            TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
+            TextDocumentPositionParams, Url, VersionedTextDocumentIdentifier,
         },
         LanguageServer, LspService,
     };
@@ -1659,12 +1670,12 @@ p-4`} />;"#,
         std::fs::write(&config_path, r##"{"theme":{"colors":{"brand":"#123456"}}}"##)
             .expect("configuration writes");
 
-        backend.refresh_unwatched_configs().await;
+        backend.refresh_unwatched_configs(false).await;
         let compiler = Arc::clone(compiler_for_uri(&backend.lock_state(), &uri));
         assert!(compiler.hover("bg-brand").and_then(|info| info.css).is_some());
 
         std::fs::remove_file(&config_path).expect("configuration removes");
-        backend.refresh_unwatched_configs().await;
+        backend.refresh_unwatched_configs(false).await;
         let compiler = Arc::clone(compiler_for_uri(&backend.lock_state(), &uri));
         assert!(compiler.hover("bg-brand").and_then(|info| info.css).is_none());
         std::fs::remove_dir(root).expect("workspace removes");
@@ -1719,18 +1730,31 @@ p-4`} />;"#,
         assert_eq!(backend.lock_state().implicit_roots.len(), 2);
 
         backend.watching_config.store(true, std::sync::atomic::Ordering::Relaxed);
-        std::fs::write(&first_config, r##"{"theme":{"colors":{"brand":"#abcdef"}}}"##).unwrap();
-        backend.lock_state().last_config_poll = Some(std::time::Instant::now());
-        backend.refresh_editor_configs().await;
+        std::fs::write(&first_config, r##"{"theme":{"colors":{"brand":"#abcdef"}}} "##).unwrap();
+        let poll = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        backend.lock_state().last_config_poll = Some(poll);
+        let edit = |version| DidChangeTextDocumentParams {
+            text_document: VersionedTextDocumentIdentifier::new(one.clone(), version),
+            content_changes: vec![TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: r#"<div class="bg-brand"></div>"#.into(),
+            }],
+        };
+        backend.did_change(edit(2)).await;
+        assert_eq!(backend.lock_state().last_config_poll, Some(poll));
+        assert_eq!(backend.lock_state().documents[&one].version, 2);
         assert!(css(&one).contains("#111111"));
-        backend.refresh_unwatched_configs().await;
+
+        backend.lock_state().last_config_poll = None;
+        backend.did_change(edit(3)).await;
         assert!(css(&one).contains("#abcdef"));
         assert!(css(&two).contains("#222222"));
         std::fs::remove_file(&first_config).unwrap();
-        backend.refresh_unwatched_configs().await;
+        backend.refresh_unwatched_configs(false).await;
         assert!(css(&one).contains("#333333"));
         std::fs::remove_file(&legacy).unwrap();
-        backend.refresh_unwatched_configs().await;
+        backend.refresh_unwatched_configs(false).await;
         assert!(css(&one).is_empty());
         assert!(css(&two).contains("#222222"));
 
@@ -1746,6 +1770,141 @@ p-4`} />;"#,
         }
         assert!(backend.lock_state().implicit_roots.is_empty());
         assert!(backend.lock_state().workspaces.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn hover_is_limited_to_class_list_contexts() {
+        let (service, socket) = LspService::new(Backend::new);
+        drop(socket);
+        let backend = service.inner();
+        for (path, text, word, expected) in [
+            ("index.html", "<p>mystery</p>", "mystery", None),
+            ("index.html", r#"<p title="mystery"></p>"#, "mystery", None),
+            ("index.html", r#"<p title="flex"></p>"#, "flex", None),
+            ("script.js", "const mystery = 0;", "mystery", None),
+            ("script.js", r#"const title = "flex";"#, "flex", None),
+            (
+                "script.js",
+                r#"const styles = clsx("mystery");"#,
+                "mystery",
+                Some("Unknown utility family"),
+            ),
+            (
+                "index.html",
+                r#"<div class="mystery"></div>"#,
+                "mystery",
+                Some("Unknown utility family"),
+            ),
+            (
+                "index.html",
+                r#"<div class="flex p-4"></div>"#,
+                "flex",
+                Some("Generated class-list CSS"),
+            ),
+        ] {
+            let uri = Url::parse(&format!("file:///virtual/{path}")).unwrap();
+            backend
+                .did_open(DidOpenTextDocumentParams {
+                    text_document: TextDocumentItem {
+                        uri: uri.clone(),
+                        language_id: String::new(),
+                        version: 1,
+                        text: text.into(),
+                    },
+                })
+                .await;
+            let position = position_at(text, (text.find(word).unwrap() + 1) as u32);
+            let hover = backend
+                .hover(HoverParams {
+                    text_document_position_params: TextDocumentPositionParams::new(
+                        TextDocumentIdentifier::new(uri),
+                        position,
+                    ),
+                    work_done_progress_params: Default::default(),
+                })
+                .await
+                .unwrap();
+            match expected {
+                None => assert!(hover.is_none(), "unexpected hover for {text}: {hover:?}"),
+                Some(message) => {
+                    assert!(format!("{hover:?}").contains(message), "{text}: {hover:?}")
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_and_implicit_roots_coexist() {
+        let (service, socket) = LspService::new(Backend::new);
+        drop(socket);
+        let backend = service.inner();
+        let root = std::env::temp_dir().join(format!(
+            "windrust-lsp-mixed-roots-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let explicit = root.join("explicit");
+        let nested = explicit.join("nested");
+        let implicit = root.join("implicit");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&implicit).unwrap();
+        let configure = |root: &std::path::Path, color: &str| {
+            let path = root.join(super::WORKSPACE_CONFIG);
+            std::fs::write(path, format!(r#"{{"theme":{{"colors":{{"brand":"{color}"}}}}}}"#))
+                .unwrap();
+        };
+        configure(&explicit, "#111111");
+        configure(&nested, "#222222");
+        configure(&implicit, "#333333");
+        let explicit_uri = Url::from_file_path(&explicit).unwrap();
+        backend
+            .initialize(InitializeParams {
+                workspace_folders: Some(vec![tower_lsp::lsp_types::WorkspaceFolder {
+                    uri: explicit_uri,
+                    name: "explicit".into(),
+                }]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        backend.watching_config.store(true, std::sync::atomic::Ordering::Relaxed);
+        let inside = Url::from_file_path(nested.join("index.html")).unwrap();
+        let outside = Url::from_file_path(implicit.join("index.html")).unwrap();
+        let source = r#"<div class="bg-brand"></div>"#;
+        for uri in [&inside, &outside] {
+            backend
+                .did_open(DidOpenTextDocumentParams {
+                    text_document: TextDocumentItem {
+                        uri: uri.clone(),
+                        language_id: "html".into(),
+                        version: 1,
+                        text: source.into(),
+                    },
+                })
+                .await;
+        }
+        let css = |uri: &Url| {
+            compiler_for_uri(&backend.lock_state(), uri)
+                .hover("bg-brand")
+                .and_then(|info| info.css)
+                .unwrap_or_default()
+        };
+        assert!(css(&inside).contains("#111111"));
+        assert!(css(&outside).contains("#333333"));
+        assert_eq!(backend.lock_state().implicit_roots.len(), 1);
+
+        configure(&implicit, "rebeccapurple");
+        backend.refresh_unwatched_configs(false).await;
+        assert!(css(&outside).contains("rebeccapurple"));
+        assert!(css(&inside).contains("#111111"));
+        backend
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier::new(outside),
+            })
+            .await;
+        assert!(backend.lock_state().implicit_roots.is_empty());
+        assert_eq!(backend.lock_state().workspaces.len(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 
