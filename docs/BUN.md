@@ -126,6 +126,53 @@ export default windrust({
   into the compiler config and import source files for discovery, or use the CLI
   for those stylesheet directives.
 
+## Serve CSS independently of Bun's HMR cache
+
+If script-only changes must be visible on the next browser refresh, the dev server
+can serve a file produced by [WindRust CLI watch](./CLI.md#watch) instead of
+linking the virtual utility stylesheet. For this example, put `index.html` and the
+browser code in `src/`, and run these commands from the project root:
+
+```sh
+mkdir -p .windrust
+windrust watch -o .windrust/dev.css src
+```
+
+Replace the virtual `href="windrust"` link in `src/index.html` with this absolute
+URL so Bun leaves it outside the HTML asset bundle:
+
+```html
+<link rel="stylesheet" href="http://127.0.0.1:3000/windrust.dev.css">
+```
+
+Run the following local development server after the first CSS build:
+
+```ts
+import homepage from "./src/index.html";
+
+Bun.serve({
+  hostname: "127.0.0.1",
+  port: 3000,
+  routes: {
+    "/": homepage,
+    "/windrust.dev.css": () => new Response(Bun.file("./.windrust/dev.css"), {
+      headers: {
+        "Content-Type": "text/css; charset=utf-8",
+        "Cache-Control": "no-store"
+      }
+    })
+  }
+});
+```
+
+The CLI also processes CSS files in its input directory. Remove a separate
+`app.css` link if the CLI already includes that file in `dev.css`.
+The CLI watches the input files directly, so additions, edits and deletions
+affect the next stylesheet response independently of Bun's bundle. It scans the
+directory you pass, not the import graph: a file still present under `src/` can
+contribute classes after its import is removed. This setup is for local
+development and requires a browser refresh to see CSS changes.
+
 For a full application, see the [Bun and Preact gallery](https://github.com/RemakeLive/windrust/tree/main/examples/bun).
 The [adapter reference](./ADAPTERS.md) describes the build hooks. For direct compiler
 calls in a server route, use the [Node.js API](./NODE.md).
