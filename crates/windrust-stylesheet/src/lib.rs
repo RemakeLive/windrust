@@ -559,14 +559,15 @@ pub fn apply_candidate_at_offset(input: &str, offset: u32) -> Option<ApplyCandid
                     continue;
                 }
                 let prelude = trim_leading_css_trivia(&input[start..open]).trim_end();
+                let at_rule = prelude.starts_with('@');
                 if in_style_rule
                     || prelude.is_empty()
-                    || is_declaration_at_rule(prelude)
-                    || is_keyframes_at_rule(prelude)
+                    || (at_rule
+                        && (is_declaration_at_rule(prelude) || is_keyframes_at_rule(prelude)))
                 {
                     return None;
                 }
-                in_style_rule |= !prelude.starts_with('@');
+                in_style_rule = !at_rule;
                 start = open + 1;
                 end = close;
                 continue;

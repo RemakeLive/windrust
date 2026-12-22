@@ -1843,6 +1843,8 @@ p-4`} />;"#,
                 Some("display:flex"),
             ),
             ("styles.css", r#".card { @apply flex; }"#, "flex", Some("display:flex")),
+            ("styles.css", r#"page { @apply flex; }"#, "flex", Some("display:flex")),
+            ("styles.css", r#"@page { @apply flex; }"#, "flex", None),
             (
                 "styles.css",
                 r#"@media (min-width: 600px) { .card { @apply flex; } }"#,
