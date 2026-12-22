@@ -30,6 +30,14 @@ test("spawnEnv drops npm_package metadata and oversized values", () => {
   assert.equal(env.PATH.split(delimiter).filter((part) => part === "/usr/bin").length, 1);
 });
 
+test("spawnEnv preserves Windows toolchain search paths and original key spelling", () => {
+  const toolchain = Array.from({ length: 70 }, (_, i) => `C:/tool-${i}`).concat("C:/rust/bin").join(";");
+  for (const key of ["PATH", "Path"]) {
+    const env = spawnEnv({ [key]: toolchain, npm_package_name: "example" }, "win32");
+    assert.deepEqual(env, { [key]: toolchain });
+  }
+});
+
 test("compactPath caps unique entries", () => {
   const parts = Array.from({ length: 80 }, (_, index) => `/p${index}`);
   const compacted = compactPath(parts.join(delimiter));

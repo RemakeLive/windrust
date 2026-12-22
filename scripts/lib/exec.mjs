@@ -12,7 +12,7 @@ const MAX_PATH_ENTRIES = 64;
  * Bun and npm inject thousands of `npm_package_*` keys; those plus a long PATH
  * make `posix_spawn("/usr/bin/bash", …)` fail with E2BIG.
  */
-export function spawnEnv(source = process.env) {
+export function spawnEnv(source = process.env, platform = process.platform) {
   const env = {};
   for (const [key, value] of Object.entries(source)) {
     if (value == null || value === "") {
@@ -35,7 +35,9 @@ export function spawnEnv(source = process.env) {
     }
     env[key] = value;
   }
-  if (source.PATH) {
+  // PATH truncation protects POSIX spawn limits. Windows uses a different
+  // process environment and may list toolchain directories after 64 entries.
+  if (platform !== "win32" && source.PATH) {
     env.PATH = compactPath(source.PATH);
   }
   return env;

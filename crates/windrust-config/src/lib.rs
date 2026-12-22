@@ -1313,7 +1313,7 @@ fn utility_definition(
             (_, false) => Ok(UtilityDefinition::ring(offset, order)),
         },
         RawUtilityDefinition::Reverse { variable, order } => {
-            if !variable.strip_prefix("--").is_some_and(|name| !name.is_empty()) {
+            if variable.strip_prefix("--").is_none_or(str::is_empty) {
                 return Err(invalid("reverse variable must be a CSS custom property"));
             }
             Ok(UtilityDefinition::reverse(variable, order))
