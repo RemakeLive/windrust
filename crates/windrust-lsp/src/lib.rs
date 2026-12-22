@@ -815,10 +815,9 @@ fn compile_document(compiler: &mut Compiler, uri: &Url, content: &str) -> Vec<Ls
         }
     }
 
-    let output = compiler.build();
-    let diagnostics = output
-        .diagnostics()
-        .iter()
+    let diagnostics = compiler
+        .build_diagnostics()
+        .into_iter()
         .filter(|diagnostic| diagnostic.source().is_none_or(|source| source == &source_id))
         .collect::<Vec<_>>();
     if diagnostics.is_empty() {
@@ -841,7 +840,7 @@ fn compile_document(compiler: &mut Compiler, uri: &Url, content: &str) -> Vec<Ls
                 Severity::Help => DiagnosticSeverity::HINT,
             }),
             code: Some(tower_lsp::lsp_types::NumberOrString::String(diagnostic.code().to_string())),
-            message: lsp_diagnostic_message(diagnostic),
+            message: lsp_diagnostic_message(&diagnostic),
             ..Default::default()
         })
         .collect()

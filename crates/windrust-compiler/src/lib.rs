@@ -1089,6 +1089,19 @@ impl Compiler {
     /// Builds all known source units into deterministic CSS and diagnostics.
     #[must_use]
     pub fn build(&mut self) -> CompileOutput {
+        self.build_inner(true)
+    }
+
+    /// Builds diagnostics for all known sources without serializing CSS.
+    ///
+    /// Uses the same candidate cache and reports the same diagnostics as [`Self::build`],
+    /// including warnings for synthesized reset rules.
+    #[must_use]
+    pub fn build_diagnostics(&mut self) -> DiagnosticBag {
+        self.build_inner(false).diagnostics
+    }
+
+    fn build_inner(&mut self, emit_css: bool) -> CompileOutput {
         let mut stats = std::mem::take(&mut self.pending_stats);
         stats.unique_candidates = self.candidate_sources.len();
         // Populate cache misses before borrowing cached rules for the output.
@@ -1131,8 +1144,10 @@ impl Compiler {
                     uses_contain_custom_properties || rule_uses_contain_custom_properties(rule);
                 uses_reverse_custom_properties =
                     uses_reverse_custom_properties || rule_uses_reverse_custom_properties(rule);
-                collect_animation_names(rule, &mut animation_names);
-                rules.push(rule);
+                if emit_css {
+                    collect_animation_names(rule, &mut animation_names);
+                    rules.push(rule);
+                }
             }
             if entry.syntax_error.is_some() || !entry.diagnostics.is_empty() {
                 for source_id in source_ids {
@@ -1185,18 +1200,23 @@ impl Compiler {
             {
                 diagnostics.push(diagnostic);
             }
-            synthesized.push(reset);
+            if emit_css {
+                synthesized.push(reset);
+            }
         }
 
-        synthesized.extend(animation_keyframe_rules(&animation_names));
-        rules.extend(synthesized.iter());
-
-        stats.rules_generated = rules.len();
-        let css = CssDocument::serialize_rules(
-            rules,
-            self.config.serialization_mode(),
-            self.config.scope(),
-        );
+        let css = if emit_css {
+            synthesized.extend(animation_keyframe_rules(&animation_names));
+            rules.extend(synthesized.iter());
+            stats.rules_generated = rules.len();
+            CssDocument::serialize_rules(
+                rules,
+                self.config.serialization_mode(),
+                self.config.scope(),
+            )
+        } else {
+            String::new()
+        };
         CompileOutput { css, diagnostics, stats }
     }
 
@@ -3898,6 +3918,23 @@ mod tests {
             assert_eq!(preview.css().matches(&format!("@keyframes {name}")).count(), 1);
         }
         assert!(!preview.css().contains("@keyframes ping"));
+    }
+
+    #[test]
+    fn diagnostics_without_css_match_full_build_and_preserve_output() {
+        let mut compiler =
+            Compiler::new(CompilerConfig::new().with_browser_target(BrowserTarget::Safari15));
+        compiler
+            .update_source(SourceInput::new(SourceId::new("index"), "blur-sm animate-spin p-[]"))
+            .expect("source is valid");
+        let diagnostics = compiler.build_diagnostics();
+        let full = compiler.build();
+        assert_eq!(&diagnostics, full.diagnostics());
+        assert!(!diagnostics.is_empty());
+        assert!(diagnostics.iter().any(|diagnostic| diagnostic.source().is_none()));
+        assert!(full.css().contains("@keyframes spin"));
+        assert!(full.css().contains(".blur-sm"));
+        assert_eq!(full.stats().cache_hits(), 3);
     }
 
     #[test]
