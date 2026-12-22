@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { build } from "vite";
 
 import { windrust } from "../dist/index.js";
 
@@ -780,4 +784,72 @@ test("does not let query submodules overwrite authored class candidates", async 
   assert.equal(await plugin.transform(".a {}", "src/app.css?url&import"), null);
   assert.deepEqual(await plugin.transform(".a {}", "src/app.css?direct"), { code: ".a {}", map: null });
   assert.equal(stylesheetCalls, 1);
+});
+
+test("a query-only Vite import registers authored JSX, not the transformed query code", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "windrust-vite-query-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const authored = 'export default <div className="p-4" />;';
+  const generated = 'export default <div className="m-8" />;';
+  await writeFile(join(root, "Card.jsx"), authored);
+  await writeFile(join(root, "main.js"), 'export { default } from "./Card.jsx?variant=1";');
+  const sources = new Map();
+  class FakeNativeCompiler {
+    updateSource(id, content) { sources.set(id, content); }
+    build() {
+      return { css: "", diagnostics: [], stats: {
+        sourcesScanned: 0, bytesScanned: 0, candidatesFound: 0, uniqueCandidates: 0,
+        candidatesParsed: 0, cacheHits: 0, rulesGenerated: 0, rulesRemoved: 0
+      }};
+    }
+    dispose() {}
+  }
+  await build({
+    root, configFile: false, logLevel: "silent",
+    plugins: [
+      {
+        name: "query-variant", enforce: "pre",
+        transform(_source, id) {
+          return id.endsWith("Card.jsx?variant=1") ? generated : null;
+        }
+      },
+      windrust({ native: FakeNativeCompiler })
+    ],
+    build: {
+      write: false,
+      lib: { entry: "main.js", formats: ["es"] },
+      rollupOptions: { external: ["react/jsx-runtime"] }
+    }
+  });
+  assert.equal(sources.get(join(root, "Card.jsx").replaceAll("\\", "/")), authored);
+  assert.equal([...sources.values()].some((source) => source.includes("m-8")), false);
+});
+
+test("query fallback stays in the project, ignores transport queries and keeps the primary source", async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), "windrust-vite-query-"));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const root = join(parent, "site");
+  await mkdir(root);
+  const file = join(root, "Card.jsx");
+  const other = join(parent, "Outside.jsx");
+  await writeFile(file, "on disk");
+  await writeFile(other, "outside the project");
+  const updates = [];
+  const watched = [];
+  class FakeNativeCompiler {
+    updateSource(_id, content) { updates.push(content); }
+  }
+  const plugin = windrust({ native: FakeNativeCompiler });
+  plugin.configResolved({ root, publicDir: false, build: { outDir: "dist" } });
+  const transform = plugin.transform.bind({ addWatchFile: (id) => watched.push(id) });
+  for (const query of ["?raw", "?inline", "?import&url", "#fragment"]) {
+    await transform("generated", file + query);
+  }
+  await transform("generated", other + "?variant=1");
+  assert.deepEqual(updates, []);
+  await transform("generated", file + "?variant=1");
+  await transform("primary", file);
+  await transform("generated", file + "?variant=2");
+  assert.deepEqual(updates, ["on disk", "primary"]);
+  assert.deepEqual(watched, [file.replaceAll("\\", "/")]);
 });

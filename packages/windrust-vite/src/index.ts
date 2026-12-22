@@ -1,5 +1,5 @@
-import { readFile, readdir } from "node:fs/promises";
-import { resolve } from "node:path";
+import { readFile, readdir, realpath, stat } from "node:fs/promises";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 
 import {
   createCompiler,
@@ -49,6 +49,7 @@ export interface ViteWatchChange {
 export interface VitePluginContext {
   warn(message: string): void;
   error(message: string): never;
+  addWatchFile?(file: string): void;
 }
 
 /** Result returned by Vite's CSS transform hook. */
@@ -241,11 +242,32 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
         }
         return { code: result.css, map: null };
       }
-      if (!/[?#]/.test(id) && shouldInclude(normalizedId)) {
+      if (!shouldInclude(normalizedId)) {
+        return null;
+      }
+      if (!/[?#]/.test(id)) {
         updateSource(normalizedId, code);
-        if (serving) {
-          buildCss(this);
+      } else {
+        // Query transforms may contain generated code. Register the authored file
+        // once if this view is its only import, never replacing a primary source.
+        const query = id.indexOf("?");
+        if (
+          !root || query < 0 || (id.includes("#") && id.indexOf("#") < query)
+          || !isAbsolute(normalizedId)
+          || /[?&](?:raw|inline|url)(?:[=&]|$)/.test(id.split("#", 1)[0] ?? "")
+          || sourceContents.has(normalizedId)
+        ) {
+          return null;
         }
+        const authored = await readProjectSource(root, normalizedId, excludedDirectories);
+        if (authored === undefined || sourceContents.has(normalizedId)) {
+          return null;
+        }
+        this.addWatchFile?.(normalizedId);
+        updateSource(normalizedId, authored);
+      }
+      if (serving) {
+        buildCss(this);
       }
       return null;
     },
@@ -279,6 +301,40 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
       }
     }
   };
+}
+
+function withinProject(root: string, file: string): boolean {
+  const child = relative(root, file);
+  return child !== "" && !isAbsolute(child)
+    && !child.split(sep).some((name) => name.startsWith(".") || name === "node_modules");
+}
+
+async function readProjectSource(
+  root: string,
+  file: string,
+  excluded: ReadonlySet<string>
+): Promise<string | undefined> {
+  const inExcludedDirectory = (base: string, path: string): boolean => Array.from(excluded).some((dir) => {
+    const excludedPath = resolve(base, relative(root, dir));
+    return path === excludedPath || path.startsWith(excludedPath + sep);
+  });
+  const absoluteFile = resolve(file);
+  if (!withinProject(root, absoluteFile) || inExcludedDirectory(root, absoluteFile)) {
+    return;
+  }
+  try {
+    const canonicalRoot = await realpath(root);
+    const canonicalFile = await realpath(absoluteFile);
+    if (!withinProject(canonicalRoot, canonicalFile) || inExcludedDirectory(canonicalRoot, canonicalFile)
+      || !(await stat(canonicalFile)).isFile()) {
+      return;
+    }
+    return await readFile(canonicalFile, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return;
+    throw error;
+  }
 }
 
 async function* vueFiles(root: string, excluded: ReadonlySet<string>): AsyncGenerator<string> {
