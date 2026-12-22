@@ -4714,7 +4714,7 @@ mod tests {
             )
             .unwrap();
         let output = compiler.build();
-        let diagnostic = &output.diagnostics()[0];
+        let diagnostic = output.diagnostics().iter().next().expect("syntax diagnostic");
         assert_eq!(diagnostic.span(), Some(Span::empty(expected)));
         assert!(diagnostic.message().ends_with(&format!("at byte {expected}")));
     }
