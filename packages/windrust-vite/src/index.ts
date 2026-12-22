@@ -222,7 +222,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
       const normalizedId = normalizeModuleId(id);
       // Virtual output is already compiled. Query/fragment variants can contain
       // generated code, not the source associated with this normalized path.
-      if (normalizedId.startsWith("\0")) {
+      if (normalizedId === resolvedVirtualId) {
         return null;
       }
       if (isCss(normalizedId)) {

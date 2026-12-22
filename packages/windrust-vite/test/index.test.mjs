@@ -733,6 +733,21 @@ test("does not reprocess generated virtual CSS as an authored stylesheet", async
   }
 });
 
+test("continues to transform authored virtual CSS from another plugin", async () => {
+  class FakeNativeCompiler {
+    transformStylesheet(id, content, path) {
+      assert.equal(id, "\0virtual:external.css");
+      assert.equal(path, id);
+      return { css: content.replace("@apply flex;", "display:flex;"), diagnostics: [] };
+    }
+  }
+  const plugin = windrust({ native: FakeNativeCompiler });
+  assert.deepEqual(await plugin.transform(".card{@apply flex;}", "\0virtual:external.css"), {
+    code: ".card{display:flex;}",
+    map: null
+  });
+});
+
 test("does not let query submodules overwrite authored class candidates", async () => {
   const sourceById = new Map();
   let stylesheetCalls = 0;
