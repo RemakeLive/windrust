@@ -816,6 +816,7 @@ fn parse_variant(segment: &str) -> Result<VariantAst<'_>, ParseError> {
         if name.is_empty() {
             return Err(ParseError::new(ParseErrorKind::MissingName, 0));
         }
+        reject_structural_name_delimiters(name)?;
         let value = parse_value_exact(base_segment, value_start + 1)?;
         return Ok(VariantAst {
             raw: segment,
@@ -826,10 +827,25 @@ fn parse_variant(segment: &str) -> Result<VariantAst<'_>, ParseError> {
     if base_segment.is_empty() {
         return Err(ParseError::new(ParseErrorKind::MissingName, 0));
     }
+    reject_structural_name_delimiters(base_segment)?;
     Ok(VariantAst {
         raw: segment,
         kind: VariantKind::Named { name: base_segment, value: None, modifier },
     })
+}
+
+fn reject_structural_name_delimiters(name: &str) -> Result<(), ParseError> {
+    let mut escaped = false;
+    for (offset, byte) in name.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if matches!(byte, b'[' | b']' | b'(' | b')') {
+            return Err(ParseError::new(ParseErrorKind::UnexpectedTrailingCharacters, offset));
+        }
+    }
+    Ok(())
 }
 
 fn parse_utility(segment: &str) -> Result<UtilityAst<'_>, ParseError> {
@@ -846,9 +862,14 @@ fn parse_utility(segment: &str) -> Result<UtilityAst<'_>, ParseError> {
     if unsigned.is_empty() {
         return Err(ParseError::new(ParseErrorKind::MissingName, 0));
     }
+    if negative && unsigned.starts_with('[') {
+        return Err(ParseError::new(ParseErrorKind::InvalidArbitraryProperty, 0));
+    }
 
     let (family, mut value) =
         split_utility(unsigned).map_err(|error| error.shifted(usize::from(negative)))?;
+    reject_structural_name_delimiters(family)
+        .map_err(|error| error.shifted(usize::from(negative)))?;
     let mut modifier = modifier_text
         .map(|text| parse_value_exact(text, 0).map_err(|error| error.shifted(base.len() + 1)))
         .transpose()?;
@@ -1592,6 +1613,26 @@ mod tests {
         assert!(parse("bg-[url(john's.jpg)]/50").is_ok());
         assert!(parse("content-['inside ] brackets']").is_ok());
         assert_eq!(decode_arbitrary("don't_stop").unwrap(), "don't stop");
+    }
+
+    #[test]
+    fn rejects_unescaped_structural_delimiters_in_names() {
+        for raw in ["da[ta]:p-4", "da[ta]-[x]:p-4", "a[b]c", "a(b)c", "a[b]c-[x]"] {
+            assert_eq!(
+                parse(raw).unwrap_err().kind(),
+                ParseErrorKind::UnexpectedTrailingCharacters,
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            parse("-[color:red]").unwrap_err().kind(),
+            ParseErrorKind::InvalidArbitraryProperty
+        );
+        for raw in
+            [r"a\[b\]c", r"da\[ta\]:p-4", "data-[state=open]:p-4", "[color:red]", "-mt-[2px]"]
+        {
+            assert!(parse(raw).is_ok(), "{raw}");
+        }
     }
 
     #[test]
