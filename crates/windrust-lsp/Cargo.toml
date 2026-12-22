@@ -21,6 +21,7 @@ windrust-compiler = { version = "0.2.0", path = "../windrust-compiler" }
 windrust-diagnostics = { version = "0.2.0", path = "../windrust-diagnostics" }
 windrust-extractor = { version = "0.2.0", path = "../windrust-extractor" }
 windrust-span = { version = "0.2.0", path = "../windrust-span" }
+windrust-stylesheet = { version = "0.2.0", path = "../windrust-stylesheet" }
 windrust-scanner = { version = "0.2.0", path = "../windrust-scanner" }
 windrust-swc = { version = "0.2.0", path = "../windrust-swc" }
 

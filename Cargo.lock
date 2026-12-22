@@ -2093,6 +2093,7 @@ dependencies = [
  "windrust-extractor",
  "windrust-scanner",
  "windrust-span",
+ "windrust-stylesheet",
  "windrust-swc",
 ]
 

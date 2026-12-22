@@ -534,6 +534,56 @@ fn defines_keyframes(css: &str, name: &str, text: &str) -> bool {
     })
 }
 
+/// Returns the authored `@apply` candidate at a UTF-8 byte offset in a CSS style rule.
+///
+/// This inspects source spans without expanding utilities or rewriting CSS. It returns
+/// `None` for comments, strings, invalid directives, and offsets outside candidates.
+#[must_use]
+pub fn apply_candidate_at_offset(input: &str, offset: u32) -> Option<ApplyCandidate> {
+    let target = usize::try_from(offset).ok()?;
+    if target >= input.len() || !input.contains("@apply") {
+        return None;
+    }
+
+    let (mut start, mut end, mut in_style_rule) = (0, input.len(), false);
+    while start <= target && target < end {
+        let item_end = match next_boundary(input, start, end).ok()? {
+            Boundary::Semicolon { end: item_end } => item_end,
+            Boundary::End => end,
+            Boundary::Block { open, close } => {
+                if target <= open {
+                    return None;
+                }
+                if target >= close {
+                    start = close + 1;
+                    continue;
+                }
+                let prelude = trim_leading_css_trivia(&input[start..open]);
+                if is_declaration_at_rule(prelude) || is_keyframes_at_rule(prelude) {
+                    return None;
+                }
+                in_style_rule |= !prelude.starts_with('@');
+                start = open + 1;
+                end = close;
+                continue;
+            }
+        };
+
+        if target < item_end {
+            if !in_style_rule {
+                return None;
+            }
+            return parse_apply_candidates(&input[start..item_end], start)
+                .ok()?
+                .candidates
+                .into_iter()
+                .find(|candidate| candidate.span().contains(offset));
+        }
+        start = item_end;
+    }
+    None
+}
+
 /// Transforms explicit `@apply` directives using the active compiler configuration.
 ///
 /// The parser is token-aware and tracks balanced CSS blocks, strings, comments, functions, and

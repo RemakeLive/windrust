@@ -653,14 +653,13 @@ impl LanguageServer for Backend {
         let position = params.text_document_position_params.position;
         let snapshot = self.lock_state().query_snapshot(&uri);
         let Some((source, compiler)) = snapshot else { return Ok(None) };
-        let Some(word) = word_at_position(&source, position) else { return Ok(None) };
-        let Some(class_list) = class_list_for_document(&uri, &source, position) else {
+        let Some((word, class_list)) = hover_candidate(&uri, &source, position) else {
             return Ok(None);
         };
         let Some(info) = compiler.hover(&word) else { return Ok(None) };
-        let class_list_css = (class_list.split_whitespace().nth(1).is_some())
-            .then(|| compiler.preview_class_list(&class_list).ok())
-            .flatten()
+        let class_list_css = class_list
+            .filter(|classes| classes.split_whitespace().nth(1).is_some())
+            .and_then(|classes| compiler.preview_class_list(&classes).ok())
             .map(|output| output.css().to_owned())
             .filter(|css| !css.is_empty());
         let mut content = format!("{}\n\n`{}`", info.description, info.candidate);
@@ -996,6 +995,36 @@ fn position_at(source: &str, offset: u32) -> Position {
     let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
     let character = prefix[line_start..].encode_utf16().count() as u32;
     Position { line, character }
+}
+
+fn hover_candidate(
+    uri: &Url,
+    source: &str,
+    position: Position,
+) -> Option<(String, Option<String>)> {
+    let offset = u32::try_from(offset_at(source, position)?).ok()?;
+    if Path::new(uri.path())
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("css"))
+    {
+        return windrust_stylesheet::apply_candidate_at_offset(source, offset)
+            .map(|candidate| (candidate.raw().to_owned(), None));
+    }
+    if let Some(class_list) = class_list_for_document(uri, source, position) {
+        return word_at_position(source, position).map(|word| (word, Some(class_list)));
+    }
+    // Template extractors also expose candidate spans for class directives and
+    // expression forms the interactive class-list preview does not support.
+    let FileKind::Framework(framework) = file_kind(uri.path()) else { return None };
+    if framework == Framework::Html {
+        return None;
+    }
+    extract_for_framework(source, framework)
+        .ok()?
+        .into_iter()
+        .find(|candidate| candidate.span().contains(offset))
+        .map(|candidate| (candidate.raw().to_owned(), None))
 }
 
 fn class_list_for_document(uri: &Url, source: &str, position: Position) -> Option<String> {
@@ -1784,6 +1813,24 @@ p-4`} />;"#,
             ("index.html", r#"<p title="flex"></p>"#, "flex", None),
             ("script.js", "const mystery = 0;", "mystery", None),
             ("script.js", r#"const title = "flex";"#, "flex", None),
+            ("widget.astro", r#"<div class:list={['flex']}></div>"#, "flex", Some("display:flex")),
+            ("widget.svelte", r#"<div class:flex={visible}></div>"#, "flex", Some("display:flex")),
+            (
+                "widget.vue",
+                r#"<template><div :class="['flex']"></div></template>"#,
+                "flex",
+                Some("display:flex"),
+            ),
+            ("styles.css", r#".card { @apply flex; }"#, "flex", Some("display:flex")),
+            (
+                "styles.css",
+                r#"@media (min-width: 600px) { .card { @apply flex; } }"#,
+                "flex",
+                Some("display:flex"),
+            ),
+            ("styles.css", r#".card { content: "@apply flex"; }"#, "flex", None),
+            ("styles.css", r#".card { /* @apply flex; */ }"#, "flex", None),
+            ("styles.css", r#".card { display: flex; }"#, "flex", None),
             (
                 "script.js",
                 r#"const styles = clsx("mystery");"#,
