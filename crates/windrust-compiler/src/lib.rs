@@ -1146,6 +1146,7 @@ impl Compiler {
         let mut uses_reverse_custom_properties = false;
         let mut animation_names = BTreeSet::new();
         let mut diagnostics = DiagnosticBag::new();
+        let mut diagnostic_sources = BTreeMap::new();
         for (raw, source_ids) in &self.candidate_sources {
             if source_ids.is_empty() {
                 continue;
@@ -1176,6 +1177,11 @@ impl Compiler {
                         .get(source_id)
                         .and_then(|candidates| candidates.get(raw))
                     {
+                        let source = (!entry.diagnostics.is_empty()).then(|| {
+                            &*diagnostic_sources
+                                .entry(source_id)
+                                .or_insert_with(|| Arc::new(source_id.clone()))
+                        });
                         for span in spans {
                             if let Some(error) = &entry.syntax_error {
                                 diagnostics.push(candidate_syntax_diagnostic(
@@ -1186,13 +1192,15 @@ impl Compiler {
                                     self.sources.get(source_id),
                                 ));
                             }
-                            for diagnostic in &entry.diagnostics {
-                                diagnostics.push(
-                                    diagnostic
-                                        .clone()
-                                        .with_source(source_id.clone())
-                                        .with_span(*span),
-                                );
+                            if let Some(source) = source {
+                                for diagnostic in &entry.diagnostics {
+                                    diagnostics.push(
+                                        diagnostic
+                                            .clone()
+                                            .with_shared_source(Arc::clone(source))
+                                            .with_span(*span),
+                                    );
+                                }
                             }
                         }
                     }
@@ -4748,6 +4756,84 @@ mod tests {
 
         assert_eq!(diagnostics.len(), 2);
         assert_ne!(diagnostics[0].span(), diagnostics[1].span());
+    }
+
+    #[test]
+    fn repeated_semantic_diagnostics_share_text_but_keep_every_source_and_span() {
+        let mut compiler = Compiler::new(CompilerConfig::new());
+        let candidate = "unknown-variant:p-4 ";
+        let text = candidate.repeat(1_024);
+        for name in ["a.html", "b.html"] {
+            compiler.update_source(SourceInput::new(SourceId::new(name), text.clone())).unwrap();
+        }
+        let output = compiler.build();
+        let diagnostics: Vec<_> = output.diagnostics().iter().collect();
+        assert_eq!(diagnostics.len(), 2_048);
+        let message = diagnostics[0].message();
+        for (index, diagnostic) in diagnostics.iter().enumerate() {
+            let name = if index < 1_024 { "a.html" } else { "b.html" };
+            assert_eq!(diagnostic.source().map(SourceId::as_str), Some(name));
+            assert_eq!(diagnostic.code().as_str(), "variant.unknown");
+            assert_eq!(
+                diagnostic.span().unwrap().start() as usize,
+                (index % 1_024) * candidate.len()
+            );
+            assert!(std::ptr::eq(message, diagnostic.message()));
+        }
+        assert!(std::ptr::eq(
+            diagnostics[0].source().unwrap(),
+            diagnostics[1_023].source().unwrap()
+        ));
+        assert_eq!(output.diagnostics(), &compiler.build_diagnostics());
+    }
+
+    #[test]
+    fn semantic_diagnostic_serialization_retains_the_original_struct_layout() {
+        use windrust_diagnostics::{
+            Diagnostic, DiagnosticCode, DiagnosticProvenance, DiagnosticSuggestion, Severity,
+        };
+
+        #[derive(serde::Serialize)]
+        struct PreviousDiagnostic<'a> {
+            severity: Severity,
+            code: DiagnosticCode,
+            message: &'a str,
+            source: Option<&'a SourceId>,
+            span: Option<Span>,
+            help: Option<&'a str>,
+            explanation: Option<&'a str>,
+            suggestions: &'a [DiagnosticSuggestion],
+            provenance: Option<&'a DiagnosticProvenance>,
+        }
+
+        let diagnostic = Diagnostic::error(DiagnosticCode::new("test"), "bad candidate")
+            .with_source(SourceId::new("src/app.html"))
+            .with_span(Span::new(3, 8).unwrap())
+            .with_help("use another utility")
+            .with_explanation("why this failed")
+            .with_suggestion(DiagnosticSuggestion::new("p-4", "use a known value"))
+            .with_provenance(
+                DiagnosticProvenance::new("utility", "padding").with_detail("builtin"),
+            );
+        for current in
+            [diagnostic, Diagnostic::new(Severity::Note, DiagnosticCode::new("note"), "note")]
+        {
+            let previous = PreviousDiagnostic {
+                severity: current.severity(),
+                code: current.code(),
+                message: current.message(),
+                source: current.source(),
+                span: current.span(),
+                help: current.help(),
+                explanation: current.explanation(),
+                suggestions: current.suggestions(),
+                provenance: current.provenance(),
+            };
+            assert_eq!(
+                serde_json::to_vec(&current).unwrap(),
+                serde_json::to_vec(&previous).unwrap()
+            );
+        }
     }
 
     #[test]

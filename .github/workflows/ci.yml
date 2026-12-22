@@ -138,12 +138,37 @@ jobs:
           "$WINDRUST_FORGE" --forge-version
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Identify Forge cache environment
+        id: forge-image
+        shell: bash
+        run: |
+          printf 'version=%s\n' "${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore compiled Forge units
+        id: forge-store
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.forge/store
+          key: windrust-forge-v0.2.2-rust1.100.1-linux-x64-${{ steps.forge-image.outputs.version }}-${{ hashFiles('Cargo.lock', '.github/actions/forge/action.yml', '.cargo/config.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: windrust-forge-v0.2.2-rust1.100.1-linux-x64-${{ steps.forge-image.outputs.version }}-${{ hashFiles('Cargo.lock', '.github/actions/forge/action.yml', '.cargo/config.toml') }}-
+      - name: Record restored Forge units
+        run: forge store status
       - name: Test static extraction without SWC
-        run: forge test --locked --no-store -p windrust-extractor --no-default-features
+        run: forge test --locked -p windrust-extractor --no-default-features
       - name: Run Clippy
-        run: forge clippy --locked --no-store --workspace --all-targets --all-features -- -D warnings
+        run: forge clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Run workspace tests
-        run: forge test --locked --no-store --workspace --all-features --no-fail-fast
+        run: forge test --locked --workspace --all-features --no-fail-fast
+      - name: Record compiled Forge units
+        run: forge store status
+      - name: Trim trusted Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: forge store gc --max-size 2G
+      - name: Save trusted Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.forge/store
+          key: ${{ steps.forge-store.outputs.cache-primary-key }}
       - name: Measure compiler and merge benchmarks
         id: benchmark
         timeout-minutes: 12
@@ -234,8 +259,6 @@ jobs:
           name: windrust-benchmark
           path: ${{ runner.temp }}/windrust-benchmark/
           if-no-files-found: error
-      - name: Package every Rust crate
-        run: cargo package --locked --workspace
       - uses: ./.github/actions/linux-rust-tool
         with:
           tool: cargo-audit
@@ -246,6 +269,21 @@ jobs:
           tool: cargo-deny
       - name: Check dependency policy and licenses
         run: cargo deny --locked check
+
+  rust-package:
+    name: Package every Rust crate
+    needs: release-tag
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/forge
+      - name: Verify every Rust package
+        # Cargo package verifies the normalized tarball by rebuilding it.
+        # Keep verification enabled, including registry resolution where required.
+        env:
+          CARGO_NET_OFFLINE: 'false'
+        run: forge package --locked --workspace
 
   rust-msrv:
     name: Rust 1.88 MSRV
@@ -296,7 +334,10 @@ jobs:
 
   bun:
     name: Bun bundler and fullstack integration
-    needs: release-tag
+    needs: [release-tag, native-linux]
+    # A Vite failure still fails its own job and blocks release assembly, but
+    # Bun can run independently once the Linux binding is validated and uploaded.
+    if: ${{ !cancelled() && needs.release-tag.result == 'success' && needs.native-linux.outputs.artifact-id != '' }}
     timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
@@ -308,15 +349,19 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - uses: ./.github/actions/forge
       - name: Install dependencies
         run: npm ci
-      - name: Build current-platform native binding
-        env:
-          CARGO: ${{ env.WINDRUST_FORGE }}
-        run: bun run build:native
+      - name: Download verified Linux binding
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windrust-native-x86_64-unknown-linux-gnu
+          path: packages/windrust-napi
+      - name: Check reused Linux binding
+        run: test -s packages/windrust-napi/windrust-napi.linux-x64-gnu.node
       - name: Build JavaScript adapters
         run: bun run build
+      - name: Smoke test packed Bun adapter with the Linux binding
+        run: npm run smoke:packed-bun -- --built-native
       - name: Cache Bun package downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -368,102 +413,54 @@ jobs:
           path: packages/windrust-wasm/dist/bindings
           if-no-files-found: error
 
-  native-smoke:
-    name: Native ${{ matrix.name }} smoke
+  native-linux:
+    name: Native Linux x64 smoke
     needs: release-tag
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Linux x64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - name: Windows x64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - name: macOS ARM64
-            os: macos-15
-            target: aarch64-apple-darwin
-          - name: macOS x64
-            os: macos-15
-            target: x86_64-apple-darwin
     timeout-minutes: 45
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    outputs:
+      artifact-id: ${{ steps.binding.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Enable Intel Node smoke tests on Apple Silicon
-        if: matrix.target == 'x86_64-apple-darwin'
-        run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          architecture: ${{ matrix.target == 'x86_64-apple-darwin' && 'x64' || '' }}
-          cache: npm
-      - name: Identify the Intel addon build environment
-        id: intel-addon-environment
-        if: matrix.target == 'x86_64-apple-darwin' && github.ref_type != 'tag' && github.event_name != 'workflow_dispatch'
-        shell: bash
-        run: |
-          set -euo pipefail
-          fingerprint=$(
-            {
-              printf '%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
-              sw_vers
-              xcodebuild -version
-              node --version
-            } | shasum -a 256 | cut -d' ' -f1
-          )
-          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
-      - name: Cache exact Intel macOS addon build
-        id: intel-addon-cache
-        if: steps.intel-addon-environment.outcome == 'success'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            packages/windrust-napi/index.js
-            packages/windrust-napi/index.d.ts
-            packages/windrust-napi/windrust-napi.darwin-x64.node
-          key: intel-napi-v1-${{ steps.intel-addon-environment.outputs.fingerprint }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**/*', 'crates/**/*', 'package.json', 'package-lock.json', 'packages/windrust-napi/**/*', 'scripts/js-tasks.mjs', '.github/actions/forge/action.yml', '.github/workflows/ci.yml') }}
       - uses: ./.github/actions/forge
-        if: steps.intel-addon-cache.outputs.cache-hit != 'true'
+      - uses: ./.github/actions/native-smoke
+        id: binding
         with:
-          target: ${{ matrix.target == 'x86_64-apple-darwin' && matrix.target || '' }}
+          target: x86_64-unknown-linux-gnu
+          node-arch: x64
+          binary: windrust-napi.linux-x64-gnu.node
+
+  native-smoke:
+    name: Native Windows x64 smoke
+    needs: release-tag
+    timeout-minutes: 45
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/forge
       - name: Install LLVM linker (Windows)
-        # Keep the linker used by the verified Windows runner pinned.
-        if: matrix.os == 'windows-latest'
         run: |
           choco install llvm --version=20.1.8 --allow-downgrade --no-progress -y
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = & "C:\Program Files\LLVM\bin\lld-link.exe" --version
           if ($LASTEXITCODE -ne 0 -or $version -notmatch "\b20\.1\.8\b") { throw "Expected lld-link 20.1.8, got $version" }
           echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
-      - name: Install dependencies
-        run: npm ci
-      - name: Build native target
-        if: steps.intel-addon-cache.outputs.cache-hit != 'true'
-        env:
-          CARGO: ${{ env.WINDRUST_FORGE }}
-        run: npm run build:native --workspace=@windrust/napi -- --target ${{ matrix.target }}
-      - name: Build Node adapter
-        run: npm run build --workspace=@windrust/node
-      - name: Build Vite adapter
-        run: npm run build --workspace=@windrust/vite
-      - name: Run native adapter smoke tests
-        run: npm run test:native --workspace=@windrust/node
-      - name: Verify packed native artifacts
-        run: npm run smoke:packed-node -- --built-native
-      - name: Verify Vite production build
-        run: npm run smoke:vite
-      - name: Upload native release artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: ./.github/actions/native-smoke
         with:
-          name: windrust-native-${{ matrix.target }}
-          path: packages/windrust-napi/*.node
-          if-no-files-found: error
+          target: x86_64-pc-windows-msvc
+          node-arch: x64
+          binary: windrust-napi.win32-x64-msvc.node
+
+  native-macos:
+    name: Validate both macOS artifacts for release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: release-tag
+    uses: ./.github/workflows/macos-smoke.yml
 
   native-package:
     name: Assemble npm release packages
-    needs: [native-smoke, wasm]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [native-linux, native-smoke, native-macos, wasm]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -529,7 +526,7 @@ jobs:
   publish-release:
     name: Attest and publish GitHub release
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [release-tag, rust-stable, rust-msrv, javascript, bun, wasm, native-package, license-validation]
+    needs: [release-tag, rust-stable, rust-package, rust-msrv, javascript, bun, wasm, native-package, license-validation]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

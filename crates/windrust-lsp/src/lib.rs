@@ -7,11 +7,11 @@
 #![deny(missing_docs)]
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -755,8 +755,8 @@ fn complete_with_analysis(
     position: Position,
     analysis: &HostAnalysis,
 ) -> Option<Vec<CompletionItem>> {
-    analysed_class_list(uri, source, position, analysis)?;
     let offset = analysis.offset_at(source, position)?;
+    analysed_class_list(uri, source, offset, analysis)?;
     let value_start = analysis
         .markup(source, offset)
         .and_then(|region| region.unquoted.as_ref())
@@ -964,9 +964,58 @@ impl From<windrust_extractor::ExtractionError> for LspExtractionError {
 #[derive(Debug, Default)]
 struct HostAnalysis {
     parsed_js: OnceLock<std::result::Result<ParsedSource, windrust_swc::ExtractionError>>,
+    js_class_lists: Mutex<EditorMemo<Arc<str>>>,
+    hovers: Mutex<HoverMemo>,
     candidates: OnceLock<std::result::Result<Vec<CandidateInput>, LspExtractionError>>,
     markup: OnceLock<Vec<MarkupClass>>,
     lines: OnceLock<Vec<usize>>,
+}
+
+// Positive and negative answers are both worth memoizing. Bound count and retained
+// text so long helper expressions or generated previews cannot fill the cache.
+const EDITOR_MEMO_ENTRIES: usize = 32;
+const EDITOR_MEMO_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+struct EditorMemo<T> {
+    entries: VecDeque<(usize, Option<T>, usize)>,
+    bytes: usize,
+}
+
+impl<T> Default for EditorMemo<T> {
+    fn default() -> Self {
+        Self { entries: VecDeque::new(), bytes: 0 }
+    }
+}
+
+impl<T: Clone> EditorMemo<T> {
+    fn get(&self, offset: usize) -> Option<Option<T>> {
+        self.entries.iter().find(|entry| entry.0 == offset).map(|entry| entry.1.clone())
+    }
+
+    fn insert(&mut self, offset: usize, value: Option<T>, bytes: usize) {
+        if bytes > EDITOR_MEMO_BYTES || self.get(offset).is_some() {
+            return;
+        }
+        while self.entries.len() >= EDITOR_MEMO_ENTRIES || self.bytes + bytes > EDITOR_MEMO_BYTES {
+            let (_, _, evicted) = self.entries.pop_front().expect("a bounded memo entry to evict");
+            self.bytes -= evicted;
+        }
+        self.bytes += bytes;
+        self.entries.push_back((offset, value, bytes));
+    }
+}
+
+#[derive(Debug, Default)]
+struct HoverMemo {
+    semantics: Weak<Compiler>,
+    entries: EditorMemo<Arc<str>>,
+}
+
+impl HoverMemo {
+    fn matches(&self, semantics: &Arc<Compiler>) -> bool {
+        self.semantics.as_ptr() == Arc::as_ptr(semantics)
+    }
 }
 
 impl HostAnalysis {
@@ -976,6 +1025,17 @@ impl HostAnalysis {
         kind: SwcSourceKind,
     ) -> std::result::Result<&ParsedSource, &windrust_swc::ExtractionError> {
         self.parsed_js.get_or_init(|| ParsedSource::parse(Arc::clone(content), kind)).as_ref()
+    }
+
+    fn js_class_list(&self, parsed: &ParsedSource, offset: u32) -> Option<Arc<str>> {
+        let key = offset as usize;
+        let lock = || self.js_class_lists.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(result) = lock().get(key) {
+            return result;
+        }
+        let result: Option<Arc<str>> = parsed.static_class_list_at_offset(offset).map(Arc::from);
+        lock().insert(key, result.clone(), result.as_ref().map_or(0, |text| text.len()));
+        result
     }
 
     fn offset_at(&self, source: &str, position: Position) -> Option<usize> {
@@ -1118,13 +1178,54 @@ fn position_at(source: &str, offset: u32) -> Position {
 }
 
 fn hover_for_document(
-    compiler: &Compiler,
+    compiler: &Arc<Compiler>,
     uri: &Url,
     source: &Arc<str>,
     position: Position,
     analysis: &HostAnalysis,
 ) -> Option<Hover> {
-    let (word, class_list) = hover_candidate(compiler, uri, source, position, analysis)?;
+    let offset = analysis.offset_at(source, position)?;
+    let lock = || analysis.hovers.lock().unwrap_or_else(|error| error.into_inner());
+    let cached = {
+        let mut memo = lock();
+        if !memo.matches(compiler) {
+            *memo =
+                HoverMemo { semantics: Arc::downgrade(compiler), entries: EditorMemo::default() };
+        }
+        memo.entries.get(offset)
+    };
+    let content = match cached {
+        Some(content) => content,
+        None => {
+            let content: Option<Arc<str>> =
+                hover_markdown(compiler, uri, source, offset, analysis).map(Arc::from);
+            let mut memo = lock();
+            // Do not overwrite a newer configuration's answers if a request
+            // that still owns the old compiler snapshot finishes late.
+            if memo.matches(compiler) {
+                memo.entries.insert(
+                    offset,
+                    content.clone(),
+                    content.as_ref().map_or(0, |text| text.len()),
+                );
+            }
+            content
+        }
+    }?;
+    Some(Hover {
+        contents: HoverContents::Scalar(MarkedString::String(content.to_string())),
+        range: None,
+    })
+}
+
+fn hover_markdown(
+    compiler: &Compiler,
+    uri: &Url,
+    source: &Arc<str>,
+    offset: usize,
+    analysis: &HostAnalysis,
+) -> Option<String> {
+    let (word, class_list) = hover_candidate(compiler, uri, source, offset, analysis)?;
     let info = compiler.hover(&word)?;
     let class_list_css = class_list
         .filter(|classes| classes.split_whitespace().nth(1).is_some())
@@ -1138,32 +1239,32 @@ fn hover_for_document(
     if let Some(css) = class_list_css {
         content.push_str(&format!("\n\nGenerated class-list CSS:\n\n```css\n{css}\n```"));
     }
-    Some(Hover { contents: HoverContents::Scalar(MarkedString::String(content)), range: None })
+    Some(content)
 }
 
 fn hover_candidate(
     compiler: &Compiler,
     uri: &Url,
     source: &Arc<str>,
-    position: Position,
+    offset: usize,
     analysis: &HostAnalysis,
-) -> Option<(String, Option<String>)> {
-    let offset = u32::try_from(analysis.offset_at(source, position)?).ok()?;
+) -> Option<(String, Option<Arc<str>>)> {
+    let byte_offset = u32::try_from(offset).ok()?;
     if Path::new(uri.path())
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("css"))
     {
-        return windrust_stylesheet::apply_candidate_at_offset(source, offset)
+        return windrust_stylesheet::apply_candidate_at_offset(source, byte_offset)
             .map(|candidate| (candidate.raw().to_owned(), None));
     }
-    if let Some(class_list) = analysed_class_list(uri, source, position, analysis) {
-        let word = word_in_analysis(source, offset as usize, analysis)?;
+    if let Some(class_list) = analysed_class_list(uri, source, offset, analysis) {
+        let word = word_in_analysis(source, offset, analysis)?;
         if matches!(file_kind(uri.path()), FileKind::Framework(_)) && class_list.contains('&') {
             // The original attribute may encode a class or a separator. Use
             // the compiler's exact candidate span instead of the raw word
             // when extraction confirms this really is an HTML attribute.
-            let region = analysis.markup(source, offset as usize)?;
+            let region = analysis.markup(source, offset)?;
             if let Some(candidates) =
                 analysis.candidates(uri, source).as_ref().ok().filter(|candidates| {
                     candidates.iter().any(|candidate| {
@@ -1173,7 +1274,7 @@ fn hover_candidate(
                 })
             {
                 let candidate =
-                    candidates.iter().find(|candidate| candidate.span().contains(offset))?;
+                    candidates.iter().find(|candidate| candidate.span().contains(byte_offset))?;
                 let decoded = windrust_scanner::decode_html_attribute(candidate.raw());
                 let decoded_list = windrust_scanner::decode_html_attribute(&class_list);
                 let word = if candidate.needs_html_attribute_decoding() {
@@ -1181,7 +1282,7 @@ fn hover_candidate(
                 } else {
                     candidate.raw()
                 };
-                return Some((word.to_owned(), Some(decoded_list.text().to_owned())));
+                return Some((word.to_owned(), Some(Arc::from(decoded_list.text()))));
             }
         }
         return Some((word, Some(class_list)));
@@ -1191,7 +1292,7 @@ fn hover_candidate(
     let FileKind::Framework(framework) = file_kind(uri.path()) else { return None };
     // Avoid parsing a whole template on arbitrary prose/identifier hovers. This
     // fallback recovers generated CSS for recognized but non-previewable forms.
-    let token = word_in_analysis(source, offset as usize, analysis)?;
+    let token = word_in_analysis(source, offset, analysis)?;
     let possible_candidate = if framework == Framework::Svelte {
         let token = token.strip_prefix("class:").unwrap_or(&token);
         token.split_once("={").map_or(token, |(class, _)| class)
@@ -1204,39 +1305,41 @@ fn hover_candidate(
         .as_ref()
         .ok()?
         .iter()
-        .find(|candidate| candidate.span().contains(offset))
+        .find(|candidate| candidate.span().contains(byte_offset))
         .map(|candidate| (candidate.raw().to_owned(), None))
 }
 
 #[cfg(test)]
 fn class_list_for_document(uri: &Url, source: &str, position: Position) -> Option<String> {
-    analysed_class_list(uri, &source.into(), position, &HostAnalysis::default())
+    let analysis = HostAnalysis::default();
+    let offset = analysis.offset_at(source, position)?;
+    analysed_class_list(uri, &source.into(), offset, &analysis).map(|list| list.to_string())
 }
 
 fn analysed_class_list(
     uri: &Url,
     source: &Arc<str>,
-    position: Position,
+    offset: usize,
     analysis: &HostAnalysis,
-) -> Option<String> {
-    let offset = analysis.offset_at(source, position)?;
+) -> Option<Arc<str>> {
     if let FileKind::JavaScript(kind) = file_kind(uri.path()) {
         if let (Ok(offset), Ok(parsed)) = (u32::try_from(offset), analysis.parsed_js(source, kind))
         {
-            return parsed.static_class_list_at_offset(offset);
+            return analysis.js_class_list(parsed, offset);
         }
     }
-    markup_class_at(source, offset, analysis)
+    markup_class_at(source, offset, analysis).map(Arc::from)
 }
 
-fn markup_class_at(source: &str, offset: usize, analysis: &HostAnalysis) -> Option<String> {
+fn markup_class_at<'a>(source: &'a str, offset: usize, analysis: &HostAnalysis) -> Option<&'a str> {
     let region = analysis.markup(source, offset)?;
-    source.get(region.content.clone()).map(str::to_owned)
+    source.get(region.content.clone())
 }
 
 #[cfg(test)]
 fn class_list_at_position(source: &str, position: Position) -> Option<String> {
     markup_class_at(source, offset_at(source, position)?, &HostAnalysis::default())
+        .map(str::to_owned)
 }
 
 #[derive(Debug)]
@@ -1650,11 +1753,18 @@ mod tests {
         assert!(original.analysis.candidates.get().is_some());
         assert!(backend.hover(hover(first, "p-4")).await.unwrap().is_some());
         let Some(CompletionResponse::Array(items)) =
-            backend.completion(completion(first, "flex", 3)).await.unwrap()
+            backend.completion(completion(first, "p-4", 1)).await.unwrap()
         else {
             panic!("expected class completions")
         };
-        assert!(items.iter().any(|item| item.label == "flex"), "{items:?}");
+        assert!(items.iter().any(|item| item.label == "p-"), "{items:?}");
+        let cached_class_list =
+            |offset| original.analysis.js_class_lists.lock().unwrap().get(offset);
+        let positive = first.find("p-4").unwrap() + 1;
+        assert!(matches!(cached_class_list(positive), Some(Some(_))));
+        assert!(backend.hover(hover(first, "const")).await.unwrap().is_none());
+        assert!(matches!(cached_class_list(1), Some(None)));
+        assert!(backend.completion(completion(first, "const", 1)).await.unwrap().is_none());
         let after_query = backend.lock_state().query_snapshot(&uri).unwrap();
         assert!(Arc::ptr_eq(&original.analysis, &after_query.analysis));
 
@@ -1716,6 +1826,65 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn editor_memo_retains_misses_and_respects_entry_and_byte_limits() {
+        let mut memo = super::EditorMemo::default();
+        memo.insert(0, None, 0);
+        assert_eq!(memo.get(0), Some(None));
+        for offset in 1..=super::EDITOR_MEMO_ENTRIES {
+            memo.insert(offset, Some(offset), 1);
+        }
+        assert!(memo.get(0).is_none());
+        assert_eq!(memo.entries.len(), super::EDITOR_MEMO_ENTRIES);
+        memo.insert(100, Some(100), super::EDITOR_MEMO_BYTES);
+        assert_eq!(memo.bytes, super::EDITOR_MEMO_BYTES);
+        assert_eq!(memo.entries.len(), 1);
+        memo.insert(200, Some(200), super::EDITOR_MEMO_BYTES + 1);
+        assert!(memo.get(200).is_none());
+        assert_eq!(memo.get(100), Some(Some(100)));
+    }
+
+    #[tokio::test]
+    async fn stylesheet_hover_memo_preserves_misses_and_refreshes_after_semantics_change() {
+        let (service, socket) = LspService::new(Backend::new);
+        drop(socket);
+        let backend = service.inner();
+        let uri = Url::parse("untitled:app.css").unwrap();
+        let source = ".panel { @apply bg-brand; /* flex */ }";
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "css".into(), 1, source.into()),
+            })
+            .await;
+        let offset = |name: &str| source.find(name).unwrap() + 1;
+        let hover = |name: &str| HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: position_at(source, offset(name) as u32),
+            },
+            work_done_progress_params: Default::default(),
+        };
+        assert!(backend.hover(hover("flex")).await.unwrap().is_none());
+        assert!(backend.hover(hover("flex")).await.unwrap().is_none());
+        let before = backend.hover(hover("bg-brand")).await.unwrap().unwrap();
+        assert!(!format!("{:?}", before.contents).contains("#123456"));
+        let original = backend.lock_state().query_snapshot(&uri).unwrap();
+        let cache = |offset| original.analysis.hovers.lock().unwrap().entries.get(offset);
+        assert!(matches!(cache(offset("flex")), Some(None)));
+        let saved = cache(offset("bg-brand")).unwrap().unwrap();
+        assert_eq!(backend.hover(hover("bg-brand")).await.unwrap(), Some(before));
+        assert!(Arc::ptr_eq(&saved, &cache(offset("bg-brand")).unwrap().unwrap()));
+
+        let config =
+            windrust_config::parse_json(r##"{"theme":{"colors":{"brand":"#123456"}}}"##).unwrap();
+        backend.lock_state().compiler = Arc::new(Compiler::new(super::compiler_config(&config)));
+        let current = backend.lock_state().query_snapshot(&uri).unwrap();
+        assert!(Arc::ptr_eq(&original.analysis, &current.analysis));
+        let after = backend.hover(hover("bg-brand")).await.unwrap().unwrap();
+        assert!(format!("{:?}", after.contents).contains("#123456"));
+        assert!(cache(offset("flex")).is_none());
     }
 
     #[test]
@@ -1781,6 +1950,74 @@ mod tests {
             assert!(ranges.iter().all(|range| range.end.character == 3));
         }
         println!("100 iterations: {:?}", start.elapsed());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn benchmark_repeated_native_hover() {
+        use std::time::{Duration, Instant};
+
+        let (service, socket) = LspService::new(Backend::new);
+        drop(socket);
+        let backend = service.inner();
+        let cases = [
+            (
+                "app.tsx",
+                r#"const view = <div className="flex p-4" />;"#,
+                (0..3_000)
+                    .map(|index| format!("const node{index} = <div className=\"flex\" />;\n"))
+                    .collect::<String>(),
+            ),
+            (
+                "app.css",
+                ".target { @apply p-4 flex; }",
+                ".tile { @apply grid items-center; }\n".repeat(3_000),
+            ),
+        ];
+        for (path, suffix, mut source) in cases {
+            let uri = Url::parse(&format!("untitled:{path}")).unwrap();
+            source.push_str(suffix);
+            let offset = (source.rfind("p-4").unwrap() + 1) as u32;
+            let params = HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: position_at(&source, offset),
+                },
+                work_done_progress_params: Default::default(),
+            };
+            backend
+                .did_open(DidOpenTextDocumentParams {
+                    text_document: TextDocumentItem::new(uri.clone(), path.into(), 1, source),
+                })
+                .await;
+            let analysis = backend.lock_state().query_snapshot(&uri).unwrap().analysis;
+            let expected = backend.hover(params.clone()).await.unwrap().unwrap();
+            let mut warm = Vec::<Duration>::new();
+            let mut cold = Vec::<Duration>::new();
+            for index in 0..240 {
+                let clear = index % 4 < 2;
+                if clear {
+                    *analysis.hovers.lock().unwrap() = super::HoverMemo::default();
+                    *analysis.js_class_lists.lock().unwrap() = super::EditorMemo::default();
+                }
+                let start = Instant::now();
+                let result = backend.hover(params.clone()).await.unwrap().unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(result, expected);
+                if clear {
+                    cold.push(elapsed);
+                } else {
+                    warm.push(elapsed);
+                }
+            }
+            warm.sort_unstable();
+            cold.sort_unstable();
+            println!(
+                "{path} median (120 hover calls each): parsed but unmemoized {:?}; memoized {:?}",
+                cold[cold.len() / 2],
+                warm[warm.len() / 2]
+            );
+        }
     }
 
     #[test]

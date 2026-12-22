@@ -91,6 +91,9 @@ export function Session({ selected }: { selected: boolean }) {
 
 Here `p-4`, `font-bold` and `bg-gray-100` all reach the compiler. A string in a `title`
 attribute or a call to an unrelated function is not a reliable way to request CSS.
+`twJoin` and `twMerge` from `tailwind-merge` accept strings and arrays of class values,
+not class dictionaries. To use an object of conditional classes, pass it through `clsx`
+first, for example `twMerge("p-4", clsx({ "font-bold": selected }))`.
 Use complete class names in JavaScript source. The SWC extractor can split a literal at
 whitespace escapes, but skips literals containing other JavaScript escapes or line continuations
 rather than reporting a class whose spelling does not match its source span.

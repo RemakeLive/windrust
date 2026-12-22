@@ -24,9 +24,9 @@ use swc_common::{sync::Lrc, BytePos, FileName, SourceMap, Span as SwcSpan, Spann
 use swc_ecma_ast::{
     ArrowExpr, BinaryOp, BlockStmt, CallExpr, Callee, CatchClause, ClassDecl, Constructor, Expr,
     FnDecl, FnExpr, ForInStmt, ForOfStmt, ForStmt, Function, ImportDecl, ImportSpecifier, JSXAttr,
-    JSXAttrName, JSXAttrOrSpread, JSXAttrValue, JSXExpr, Lit, MemberProp, ObjectPatProp,
-    ParamOrTsParamProp, Pat, Program, Prop, PropName, PropOrSpread, Str, Tpl, TsParamPropParam,
-    VarDecl, VarDeclKind,
+    JSXAttrName, JSXAttrOrSpread, JSXAttrValue, JSXExpr, Lit, MemberProp, ModuleItem,
+    ObjectPatProp, ParamOrTsParamProp, Pat, Program, Prop, PropName, PropOrSpread, Stmt, Str, Tpl,
+    TsParamPropParam, VarDecl, VarDeclKind,
 };
 use swc_ecma_parser::{lexer::Lexer, EsSyntax, Parser, StringInput, Syntax, TsSyntax};
 use swc_ecma_visit::{Visit, VisitWith};
@@ -1259,6 +1259,26 @@ impl ClassListVisitor<'_> {
 }
 
 impl Visit for ClassListVisitor<'_> {
+    // Class-list results always contain the cursor. There is no need to walk
+    // unrelated branches or revisit bindings, which are collected separately.
+    fn visit_module_item(&mut self, node: &ModuleItem) {
+        if self.result.is_none() && self.contains(node.span()) {
+            node.visit_children_with(self);
+        }
+    }
+
+    fn visit_stmt(&mut self, node: &Stmt) {
+        if self.result.is_none() && self.contains(node.span()) {
+            node.visit_children_with(self);
+        }
+    }
+
+    fn visit_expr(&mut self, node: &Expr) {
+        if self.result.is_none() && self.contains(node.span()) {
+            node.visit_children_with(self);
+        }
+    }
+
     fn visit_jsx_attr_or_spread(&mut self, node: &JSXAttrOrSpread) {
         if let (None, JSXAttrOrSpread::SpreadElement(spread)) = (&self.result, node) {
             if self.contains(spread.expr.span()) {
@@ -1266,7 +1286,9 @@ impl Visit for ClassListVisitor<'_> {
                     .find_map(|value| self.hovered_jsx_class_expression(value));
             }
         }
-        node.visit_children_with(self);
+        if self.result.is_none() && self.contains(node.span()) {
+            node.visit_children_with(self);
+        }
     }
 
     fn visit_jsx_attr(&mut self, node: &JSXAttr) {
@@ -1285,7 +1307,9 @@ impl Visit for ClassListVisitor<'_> {
                 _ => {}
             }
         }
-        node.visit_children_with(self);
+        if self.result.is_none() && self.contains(node.span()) {
+            node.visit_children_with(self);
+        }
     }
 
     fn visit_call_expr(&mut self, node: &CallExpr) {
@@ -1323,7 +1347,9 @@ impl Visit for ClassListVisitor<'_> {
                 }
             }
         }
-        node.visit_children_with(self);
+        if self.result.is_none() && self.contains(node.span) {
+            node.visit_children_with(self);
+        }
     }
 }
 
@@ -1493,12 +1519,46 @@ mod tests {
     #[test]
     fn distinguishes_tailwind_merge_arrays_from_clsx_dictionaries() {
         let source = r#"
+            import clsx from 'clsx';
             import { twJoin, twMerge } from 'tailwind-merge';
-            twJoin(...["flex"], { "hidden": active });
-            twMerge({ "p-2": active }, clsx({ "grid": active }));
+            twJoin(...["flex"], { "hidden": active }, ["inline", [{ "block": active }]]);
+            twMerge({ "p-2": active }, ["p-4", { "p-6": active }], clsx({ "grid": active }));
         "#;
 
-        assert_eq!(raws(source, SourceKind::TypeScript), ["flex", "grid"]);
+        let kind = SourceKind::TypeScript;
+        assert_eq!(raws(source, kind), ["flex", "inline", "p-4", "grid"]);
+        let parsed = super::ParsedSource::parse(source, kind).unwrap();
+        for ignored in ["hidden", "block", "p-2", "p-6"] {
+            let offset = source.find(ignored).unwrap() as u32;
+            assert_eq!(parsed.static_class_list_at_offset(offset), None);
+        }
+        for included in ["flex", "inline", "p-4", "grid"] {
+            let offset = source.find(included).unwrap() as u32;
+            assert_eq!(parsed.static_class_list_at_offset(offset).as_deref(), Some(included));
+        }
+    }
+
+    #[test]
+    fn finds_class_lists_in_only_the_cursor_branch_of_a_large_parsed_module() {
+        let mut source = String::from("import { clsx as classes } from 'clsx';\n");
+        for index in 0..256 {
+            source.push_str(&format!(
+                "export const section{index} = () => <div data-name='outside' \
+                 className={{classes('p-4', enabled && 'grid')}} />;\n"
+            ));
+        }
+        let parsed = super::ParsedSource::parse(source.as_str(), SourceKind::Tsx).unwrap();
+        for (class, expected) in [("p-4", "p-4"), ("grid", "p-4 grid")] {
+            for (offset, _) in source.match_indices(class).step_by(127) {
+                assert_eq!(
+                    parsed.static_class_list_at_offset(offset as u32).as_deref(),
+                    Some(expected)
+                );
+            }
+        }
+        for (offset, _) in source.match_indices("outside").step_by(127) {
+            assert_eq!(parsed.static_class_list_at_offset(offset as u32), None);
+        }
     }
 
     #[test]

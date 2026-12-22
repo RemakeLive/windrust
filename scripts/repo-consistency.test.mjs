@@ -260,13 +260,59 @@ test("release-tag validation gates CI jobs without failing non-tag refs", () => 
   assert.match(releaseTag, /\[\[ "\$GITHUB_REF_NAME" =~ \^v/);
   assert.match(releaseTag, /git merge-base --is-ancestor HEAD refs\/remotes\/origin\/main/);
 
-  for (const job of ["rust-stable", "rust-msrv", "javascript", "bun", "wasm", "native-smoke", "license-validation"]) {
+  for (const job of ["rust-stable", "rust-package", "rust-msrv", "javascript", "wasm", "native-linux", "native-smoke", "native-macos", "license-validation"]) {
     assert.match(section(job), /^    needs: release-tag$/m, `${job} waits for release-tag`);
   }
+  assert.match(section("bun"), /^    needs: \[release-tag, native-linux\]$/m);
+  const tagPushOnly = /^    if: github\.event_name == 'push' && github\.ref_type == 'tag'$/m;
+  assert.match(section("native-macos"), tagPushOnly, "ordinary CI does not request a macOS runner");
+  assert.match(section("native-macos"), /^    uses: \.\/\.github\/workflows\/macos-smoke\.yml$/m);
+  assert.match(section("native-package"), tagPushOnly, "full package assembly requires a tag");
+  assert.match(section("native-package"), /^    needs: \[native-linux, native-smoke, native-macos, wasm\]$/m);
+  assert.doesNotMatch(section("native-package"), /(?:always|cancelled|failure)\(/, "failed native checks still block package assembly");
   const publishNeeds = workflow.match(/  publish-release:[\s\S]*?^    needs: \[([^\]]+)\]$/m)?.[1] ?? "";
-  for (const job of ["release-tag", "rust-stable", "rust-msrv", "javascript", "bun", "wasm", "native-package", "license-validation"]) {
+  for (const job of ["release-tag", "rust-stable", "rust-package", "rust-msrv", "javascript", "bun", "wasm", "native-package", "license-validation"]) {
     assert.ok(publishNeeds.split(/,\s*/).includes(job), `publish-release needs ${job}`);
   }
+});
+
+test("native smoke keeps both macOS architectures and shares the verified Linux binary", () => {
+  const workflow = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8").replaceAll("\r\n", "\n");
+  const action = readFileSync(join(root, ".github/actions/native-smoke/action.yml"), "utf8").replaceAll("\r\n", "\n");
+  const section = (job) => workflow.match(new RegExp(`\\n  ${job}:\\n([\\s\\S]*?)(?=\\n  [a-z0-9-]+:|$)`))?.[1] ?? "";
+  const mac = readFileSync(join(root, ".github/workflows/macos-smoke.yml"), "utf8").replaceAll("\r\n", "\n");
+  assert.match(mac, /^on:\n  workflow_dispatch:\n  workflow_call:\n/m, "manual and release use the same smoke workflow");
+  assert.doesNotMatch(mac, /pull_request|^  push:|attestations:|contents: write/m);
+  assert.match(mac, /runs-on: macos-26/);
+  assert.match(mac, /target: aarch64-apple-darwin\n          node-arch: arm64\n          binary: windrust-napi\.darwin-arm64\.node/);
+  assert.match(mac, /target: x86_64-apple-darwin\n          node-arch: x64\n          binary: windrust-napi\.darwin-x64\.node/);
+  assert.equal((mac.match(/uses: \.\/\.github\/actions\/native-smoke/g) ?? []).length, 2);
+  assert.equal((mac.match(/uses: \.\/\.github\/actions\/forge/g) ?? []).length, 1);
+  assert.match(mac, /id: rosetta\n        if: \$\{\{ !cancelled\(\) && steps\.forge\.outcome == 'success' \}\}/);
+  assert.match(mac, /name: Build and smoke-test x64\n        if: \$\{\{ !cancelled\(\) && steps\.rosetta\.outcome == 'success' \}\}/);
+  assert.doesNotMatch(mac, /continue-on-error/);
+  assert.match(action, /run: npm ci/);
+  assert.match(action, /process\.arch !== process\.env\.EXPECTED_ARCH/);
+  for (const command of ["test:native", "smoke:packed-node", "smoke:vite"]) {
+    assert.ok(action.includes(command), command);
+  }
+  assert.ok(action.includes("path: packages/windrust-napi/${{ inputs.binary }}"));
+  assert.ok(action.indexOf("run: npm run smoke:packed-node") < action.indexOf("id: upload"));
+  assert.ok(action.indexOf("id: upload") < action.indexOf("name: Build Vite adapter"));
+  assert.match(action, /value: \$\{\{ steps\.upload\.outputs\.artifact-id \}\}/);
+  assert.match(action, /id: upload\n      uses: actions\/upload-artifact@/, "upload must keep the implicit success condition");
+  assert.doesNotMatch(action, /continue-on-error/);
+  assert.match(section("native-linux"), /artifact-id: \$\{\{ steps\.binding\.outputs\.artifact-id \}\}/);
+  assert.match(section("bun"), /if: \$\{\{ !cancelled\(\) && needs\.release-tag\.result == 'success' && needs\.native-linux\.outputs\.artifact-id != '' \}\}/);
+  assert.doesNotMatch(section("bun"), /build:native/);
+  assert.match(section("bun"), /name: windrust-native-x86_64-unknown-linux-gnu/);
+  assert.match(section("bun"), /npm run smoke:packed-bun -- --built-native/);
+  assert.match(section("rust-package"), /forge package --locked --workspace/);
+  assert.doesNotMatch(section("rust-package"), /--no-verify/);
+  const stable = section("rust-stable");
+  assert.match(stable, /actions\/cache\/restore@/);
+  assert.match(stable, /if: github.event_name == 'push' && github.ref == 'refs\/heads\/main'\n        uses: actions\/cache\/save@/);
+  assert.match(stable, /forge test --locked --no-store --profile bench/);
 });
 
 function workflowRunBlock(stepName) {

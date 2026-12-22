@@ -1403,7 +1403,14 @@ pub(super) fn safe_arbitrary_with_raw_error(
     let decoded = decode_arbitrary(content).map_err(|_| {
         UtilityError::new(UtilityErrorKind::InvalidArbitraryValue, family, Some(content))
     })?;
-    if decoded != content && !windrust_css_ir::is_safe_css_fragment(&decoded) {
+    // Without escapes, decoding only turns underscores into ASCII spaces outside
+    // quotes/URLs. Neither byte can change the fragment guard's structural state
+    // or form a rejected delimiter. Escapes can expose new syntax, so keep both
+    // checks whenever an escape actually changes the value.
+    if content.as_bytes().contains(&b'\\')
+        && decoded != content
+        && !windrust_css_ir::is_safe_css_fragment(&decoded)
+    {
         return Err(UtilityError::new(
             UtilityErrorKind::InvalidArbitraryValue,
             family,

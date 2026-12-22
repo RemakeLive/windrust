@@ -12,15 +12,17 @@
       "MANIFEST.json"
     ]
   },
-  "file_count": 353,
+  "file_count": 355,
   "files": [
     ".cargo/config.toml",
     ".gitattributes",
     ".github/SECURITY.md",
     ".github/actions/forge/action.yml",
     ".github/actions/linux-rust-tool/action.yml",
+    ".github/actions/native-smoke/action.yml",
     ".github/workflows/ci.yml",
     ".github/workflows/docs.yml",
+    ".github/workflows/macos-smoke.yml",
     ".github/workflows/pages.yml",
     ".gitignore",
     "AGENTS.md",
