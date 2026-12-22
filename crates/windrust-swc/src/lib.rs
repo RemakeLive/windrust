@@ -591,8 +591,12 @@ impl<'source> CandidateVisitor<'source> {
             .source
             .get(start..end)
             .ok_or_else(|| ExtractionError::invalid_span(u32::try_from(start).ok()))?;
-        let scan_input =
-            if js_escape { mask_escaped_whitespace(region) } else { Cow::Borrowed(region) };
+        let scan_input = if js_escape {
+            let Some(input) = stable_literal_scan_input(region) else { return Ok(()) };
+            input
+        } else {
+            Cow::Borrowed(region)
+        };
         for token in scan_checked(&scan_input).map_err(ExtractionError::source_too_large)? {
             let local_start = usize::try_from(token.span().start())
                 .map_err(|_| ExtractionError::invalid_span(u32::try_from(start).ok()))?;
@@ -1121,10 +1125,7 @@ impl Visit for CandidateVisitor<'_> {
             for argument in &node.args {
                 let position = ClassPosition::for_argument(argument.spread.is_some());
                 visit_class_literals(&argument.expr, objects, position, 0, &mut |literal| {
-                    let result = self.add_literal(
-                        literal.span(),
-                        !matches!(literal, ClassLiteral::Identifier(_)),
-                    );
+                    let result = self.add_literal(literal.span(), true);
                     self.record_error(result);
                 });
             }
@@ -1274,15 +1275,16 @@ impl Visit for ClassListVisitor {
     }
 }
 
-// Replace JS whitespace escapes with space bytes of the same length. Scanning can split
-// classes at those positions without losing the link to the original source.
-fn mask_escaped_whitespace(source: &str) -> Cow<'_, str> {
+// Replace JS whitespace escapes with space bytes of the same length so unchanged
+// candidates keep exact source spans. A non-whitespace escape or line continuation
+// changes the candidate spelling; don't pass an unrepresentable literal to the compiler.
+fn stable_literal_scan_input(source: &str) -> Option<Cow<'_, str>> {
     let mut masked = None::<Vec<u8>>;
     let mut cursor = 0;
     while let Some(relative) = source[cursor..].find('\\') {
         let escape = cursor + relative;
         let start = escape + 1;
-        let Some(first) = source[start..].chars().next() else { break };
+        let first = source[start..].chars().next()?;
         let end = start + first.len_utf8();
         let (value, end) = match first {
             'x' => decode_hex_escape(source, end, 2).unwrap_or((first, end)),
@@ -1303,19 +1305,20 @@ fn mask_escaped_whitespace(source: &str) -> Cow<'_, str> {
             't' => ('\t', end),
             'f' => ('\x0c', end),
             'v' => ('\x0b', end),
-            // A raw line terminator after a backslash is a JS line continuation.
-            '\r' | '\n' | '\u{2028}' | '\u{2029}' => {
-                cursor = end;
-                continue;
-            }
+            // A line continuation is removed, not converted to whitespace.
+            '\r' | '\n' | '\u{2028}' | '\u{2029}' => return None,
             _ => (first, end),
         };
-        if value.is_whitespace() || value == '\u{feff}' {
-            masked.get_or_insert_with(|| source.as_bytes().to_vec())[escape..end].fill(b' ');
+        if !value.is_whitespace() && value != '\u{feff}' {
+            return None;
         }
+        masked.get_or_insert_with(|| source.as_bytes().to_vec())[escape..end].fill(b' ');
         cursor = end;
     }
-    masked.and_then(|bytes| String::from_utf8(bytes).ok()).map_or(Cow::Borrowed(source), Cow::Owned)
+    match masked {
+        Some(bytes) => String::from_utf8(bytes).ok().map(Cow::Owned),
+        None => Some(Cow::Borrowed(source)),
+    }
 }
 
 fn decode_hex_escape(source: &str, start: usize, length: usize) -> Option<(char, usize)> {
@@ -1712,8 +1715,15 @@ mod tests {
     }
 
     #[test]
-    fn escaped_backslashes_and_direct_jsx_attributes_keep_literal_escape_text() {
-        assert_eq!(raws(r#"clsx("p-4\\np-8")"#, SourceKind::JavaScript), vec![r"p-4\\np-8"]);
+    fn js_nonwhitespace_escapes_never_emit_incorrect_raw_candidates() {
+        let source = r#"clsx("p-\x2d4", "p-\u{34}", "before:content-[\"x\"]", "p-4\\np-8",`p-\u0034`,
+            "p-\
+4", 'grid');"#;
+        assert_eq!(raws(source, SourceKind::JavaScript), ["grid"]);
+    }
+
+    #[test]
+    fn direct_jsx_attributes_still_follow_html_backslash_rules() {
         assert_eq!(raws(r#"<div className="p-4\np-8" />"#, SourceKind::Jsx), vec![r"p-4\np-8"]);
     }
 
