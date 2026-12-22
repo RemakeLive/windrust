@@ -40,7 +40,11 @@ try {
 ```
 
 Each factory call creates a separate compiler instance. It shares the initialized
-bindings with other instances. The lower-level `createWasmCompiler(module, ...)`
+bindings with other instances. Equivalent byte views are matched by content.
+Reuse the same Request, Response or WebAssembly.Module object for later calls:
+the adapter does not consume request/response bodies or inspect an opaque
+compiled module to guess that two source objects are equivalent. Empty
+strings and byte buffers are rejected before initialization. The lower-level `createWasmCompiler(module, ...)`
 remains available for hosts that initialize their own bindings.
 
 For code shared with `@windrust/node`, use the Node-compatible facade.

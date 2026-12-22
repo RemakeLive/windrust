@@ -1,4 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
+import ts from "typescript";
 
 for (const path of [
   "dist/index.js",
@@ -15,13 +16,29 @@ for (const path of [
   }
 }
 
-const api = await import("./dist/index.js");
-for (const name of [
+const factories = [
   "createWasmCompiler", "createWasmCompilerAdapter",
   "createBundledWasmCompiler", "createBundledWasmCompilerAdapter"
-]) {
+];
+const api = await import("./dist/index.js");
+for (const name of factories) {
   if (typeof api[name] !== "function") {
     throw new Error(`Cannot pack @windrust/wasm: dist/index.js is missing ${name}`);
+  }
+}
+const declarationPath = "dist/index.d.ts";
+const declarations = ts.createSourceFile(declarationPath, readFileSync(new URL(declarationPath, import.meta.url), "utf8"), ts.ScriptTarget.Latest);
+if (declarations.parseDiagnostics.length) {
+  throw new Error(`Cannot pack @windrust/wasm: ${declarationPath} does not parse`);
+}
+const declaredFactories = new Set(declarations.statements.flatMap((statement) =>
+  ts.isFunctionDeclaration(statement) && statement.name &&
+    statement.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)
+    ? [statement.name.text] : []
+));
+for (const name of factories) {
+  if (!declaredFactories.has(name)) {
+    throw new Error(`Cannot pack @windrust/wasm: ${declarationPath} is missing ${name}`);
   }
 }
 const module = new WebAssembly.Module(readFileSync(new URL("dist/bindings/windrust_wasm_bg.wasm", import.meta.url)));

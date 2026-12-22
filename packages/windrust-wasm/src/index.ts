@@ -189,7 +189,11 @@ export interface WasmCompilerOptions {
   readonly pretty?: boolean | null;
   readonly config?: string | null;
   readonly browserTarget?: BrowserTarget | null;
-  /** Bundled bytes, module, or URL. Later calls must use the same source. */
+  /**
+   * Module source; later calls must use the same source. Byte views are
+   * compared by content; Request, Response and WebAssembly.Module use object
+   * identity because their headers, streams or binary contents can differ.
+   */
   readonly moduleSource?: BufferSource | WebAssembly.Module | Request | Response | URL | string;
 }
 

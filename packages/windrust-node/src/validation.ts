@@ -103,10 +103,10 @@ function isRegExp(value: unknown): boolean {
 }
 
 function validModuleSource(value: unknown): boolean {
-  return typeof value === "string"
+  return (typeof value === "string" && value.trim().length > 0)
     || (typeof URL !== "undefined" && value instanceof URL)
     || (typeof ArrayBuffer !== "undefined"
-      && (isArrayBuffer(value) || ArrayBuffer.isView(value)))
+      && ((isArrayBuffer(value) || ArrayBuffer.isView(value)) && value.byteLength > 0))
     || isWasmModule(value)
     || (typeof Request !== "undefined" && value instanceof Request)
     || (typeof Response !== "undefined" && value instanceof Response);
