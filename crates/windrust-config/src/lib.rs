@@ -1388,7 +1388,7 @@ mod tests {
             r#""type":"ancestor","prefix":" ""#,
             r#""type":"selector","pattern":" ""#,
             r#""type":"media","name":"media","prelude":" ""#,
-            r#""type":"at-rule","name":"supports","prelude":"""#,
+            r#""type":"atRule","name":"supports","prelude":"""#,
         ] {
             assert!(
                 parse_json(&format!(r#"{{"variants":{{"bad":{{{variant},"order":4}}}}}}"#))
@@ -1396,7 +1396,7 @@ mod tests {
                 "{variant}"
             );
         }
-        assert!(parse_json(r#"{"variants":{"startup":{"type":"at-rule","name":"starting-style","prelude":"","order":4}}}"#).is_ok());
+        assert!(parse_json(r#"{"variants":{"startup":{"type":"atRule","name":"starting-style","prelude":"","order":4}}}"#).is_ok());
     }
 
     #[test]
