@@ -207,6 +207,15 @@ test("prepack validates JS exports, binary integrity and binding compatibility",
   assert.match(run().stderr, /index.d.ts does not parse/);
   writeFileSync(declarationPath, "export {};\n");
   assert.match(run().stderr, /index.d.ts is missing createWasmCompiler/);
+  writeFileSync(declarationPath, [
+    "export declare function createWasmCompiler(): WasmCompiler;",
+    "export declare function createWasmCompilerAdapter(): WasmCompilerAdapter;",
+    "export declare function createBundledWasmCompiler(): Promise<WasmCompiler>;",
+    "export declare function createBundledWasmCompilerAdapter(): Promise<WasmCompilerAdapter>;"
+  ].join("\n"));
+  const missingTypes = run();
+  assert.notEqual(missingTypes.status, 0, "factory declarations with missing types must fail");
+  assert.match(missingTypes.stderr, /index.d.ts.*Cannot find name 'WasmCompiler'/s);
   rmSync(validationPath);
   assert.match(run().stderr, /without dist\/validation.js/);
 });

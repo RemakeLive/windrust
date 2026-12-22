@@ -215,6 +215,18 @@ fn benchmark_compiler(report: &mut Report) {
         black_box(compiler.build());
     });
 
+    let mut repeated_diagnostics = Compiler::new(CompilerConfig::new());
+    repeated_diagnostics
+        .update_source(SourceInput::new(
+            SourceId::new("src/repeated-errors.html"),
+            "unknown-variant:p-4 ".repeat(20_000),
+        ))
+        .expect("diagnostic fixture is valid source");
+    assert_eq!(repeated_diagnostics.build_diagnostics().len(), 20_000);
+    report.measure("repeated-semantic-diagnostics-20000", 10, |_| {
+        black_box(repeated_diagnostics.build_diagnostics());
+    });
+
     let mut editor = Compiler::new(CompilerConfig::new());
     let document = (0..1_000)
         .map(|index| format!(r#"<div class="w-[{index}px] gap-4 md:grid"></div>"#))

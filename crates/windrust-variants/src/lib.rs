@@ -1928,6 +1928,25 @@ mod tests {
     }
 
     #[test]
+    fn preserves_valid_negative_media_query_range_values() {
+        let theme = Theme::builder().breakpoint("negative", "-20px").build();
+        let registry = VariantRegistry::new();
+        for (raw, expected) in [
+            ("negative:p-4", "(min-width: -20px)"),
+            ("min-negative:p-4", "(min-width: -20px)"),
+            ("max-negative:p-4", "(width < -20px)"),
+            ("min-[-1px]:p-4", "(min-width: -1px)"),
+            ("max-[-1px]:p-4", "(width < -1px)"),
+        ] {
+            let candidate = parse(raw).expect("responsive variant syntax is valid");
+            let rule = apply(&candidate, base_rule(), &theme, &registry)
+                .expect("negative media query values are valid CSS");
+            assert_eq!(rule.at_rule_name(), Some("media"), "{raw}");
+            assert_eq!(rule.prelude(), Some(expected), "{raw}");
+        }
+    }
+
+    #[test]
     fn applies_relational_and_width_variants() {
         let has = parse("has-[img]:p-4").expect("has variant is valid");
         let has_rule = apply(&has, base_rule(), &Theme::default(), &VariantRegistry::new())

@@ -41,7 +41,8 @@ The adapter keeps one compiler across Bun build cycles and updates only changed 
 retains unchanged modules when Bun omits them from an incremental callback, and removes
 deleted files when Bun reloads virtual CSS. To prune existing but unreachable files in serve
 mode, supply the complete list of HTML route entrypoints. If an HMR update rebuilds only a
-script and Bun keeps the virtual stylesheet cached, CSS stays unchanged until a fresh build.
+script, Bun may keep serving the cached stylesheet even after a browser refresh. Save an edit
+to the HTML route that links `windrust` or restart the dev server to regenerate the CSS.
 Imported `.css` files use the native `transformStylesheet` API shared by Node and Vite.
 
 Pass `debug: true` to log build numbers, retained source counts, successful rebuilds, and HMR

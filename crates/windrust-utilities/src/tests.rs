@@ -684,6 +684,62 @@ fn rejects_control_comment_and_style_termination_sequences() {
 }
 
 #[test]
+fn arbitrary_fragment_validation_omits_only_the_provably_redundant_scan() {
+    use super::values::safe_arbitrary_with_raw_error;
+    use windrust_css_ir::is_safe_css_fragment;
+    use windrust_syntax::decode_arbitrary;
+
+    fn reference(input: &str) -> Result<String, UtilityErrorKind> {
+        if !is_safe_css_fragment(input) {
+            return Err(UtilityErrorKind::InvalidDeclaration);
+        }
+        let decoded =
+            decode_arbitrary(input).map_err(|_| UtilityErrorKind::InvalidArbitraryValue)?;
+        if decoded != input && !is_safe_css_fragment(&decoded) {
+            return Err(UtilityErrorKind::InvalidArbitraryValue);
+        }
+        Ok(decoded)
+    }
+
+    let check = |input: &str| {
+        let actual =
+            safe_arbitrary_with_raw_error(input, "fixture", UtilityErrorKind::InvalidDeclaration)
+                .map_err(|err| err.kind());
+        assert_eq!(actual, reference(input), "{input:?}");
+    };
+    for input in [
+        "calc(100%_-_2rem)",
+        "url(images/theme_dark.svg)",
+        "color-mix(in_srgb,_red_50%,_blue)",
+        "rgb(0_0_0_/_0.5)",
+        "var(--café,_red)",
+        r"font\_name",
+        r"url(images/theme\)dark.svg)",
+        r#"'quoted_value'"#,
+        "calc(100%_-_2rem",
+        "rgb(1_2_3)\n",
+        "rgb(1_2_3)\u{0008}",
+    ] {
+        check(input);
+    }
+    // Compare short structural combinations too, including every single-byte
+    // escape context; assertions cover output as well as rejection category.
+    let alphabet = ['_', 'a', ' ', '\\', '\'', '"', '(', ')', '[', ']'];
+    let mut input = String::new();
+    for first in alphabet {
+        for second in alphabet {
+            for third in alphabet {
+                for fourth in alphabet {
+                    input.clear();
+                    input.extend([first, second, third, fourth]);
+                    check(&input);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn arbitrary_properties_decode_once_and_report_invalid_raw_declarations() {
     let theme = Theme::default();
     let registry = UtilityRegistry::default();

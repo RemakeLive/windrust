@@ -401,24 +401,83 @@ test("updates imported CSS during an incremental development build", async () =>
   }
 });
 
-test("uses Bun's live development server mode alongside incremental graph builds", async () => {
-  const server = Bun.serve({
-    port: 0,
-    development: { hmr: true, console: false },
-    routes: {
-      "/": new Response("windrust dev server")
-    },
-    fetch() {
-      return new Response("Not found", { status: 404 });
-    }
+test("serves fresh utility CSS after an HTML route removes and reimports a source", async () => {
+  const leafEntrypoint = '<script type="module" src="./leaf.ts"></script>';
+  const page = (script: string) =>
+    `<!doctype html><link rel="stylesheet" href="windrust">${script}<main class="p-4"></main>`;
+  const adapter = import.meta.resolve("../dist/index.js");
+  const root = await makeProject({
+    "bunfig.toml": '[serve.static]\nplugins = ["./windrust.plugin.ts"]\n',
+    "windrust.plugin.ts": `import { windrust } from ${JSON.stringify(adapter)};
+      const STATS = ${JSON.stringify(STATS)};
+      ${FakeNativeCompiler.toString()}
+      export default windrust({ native: FakeNativeCompiler, serveEntrypoints: ["./index.html"] });`,
+    "server.ts": `import page from "./index.html";
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        development: { hmr: true, console: false },
+        routes: { "/": page }
+      });
+      await Bun.write("./server-url", server.url.href);`,
+    "index.html": page(leafEntrypoint),
+    "leaf.ts": 'console.log("p-8");'
   });
+  const server = Bun.spawn([process.execPath, "server.ts"], { cwd: root, stdout: "ignore", stderr: "inherit" });
   try {
-    assert.equal(server.development, true);
-    assert.equal(await (await fetch(server.url)).text(), "windrust dev server");
+    let url = "";
+    await checkEventually(async () => {
+      url = await Bun.file(join(root, "server-url")).text();
+      assert.ok(url);
+    });
+
+    async function checkCss(expected: RegExp, absent?: RegExp) {
+      await checkEventually(async () => {
+        const html = await fetch(url, { signal: AbortSignal.timeout(1_000) });
+        assert.equal(html.status, 200);
+        const stylesheet = /<link[^>]*href="([^"]+\.css)"/.exec(await html.text())?.[1];
+        assert.ok(stylesheet, "Bun should expose the bundled CSS route");
+        const response = await fetch(new URL(stylesheet, url), { signal: AbortSignal.timeout(1_000) });
+        assert.equal(response.status, 200);
+        const css = await response.text();
+        assert.match(css, /[.]p-4\s*[{]/);
+        assert.match(css, expected);
+        if (absent) assert.doesNotMatch(css, absent);
+      });
+    }
+    const old = /[.]p-8\s*[{]/;
+    const replacement = /[.]flex\s*[{]/;
+    await checkCss(old, replacement);
+
+    // Bun reloads the stylesheet when the HTML route changes. Do not assert
+    // that JS-only HMR invokes the virtual stylesheet loader.
+    await writeFile(join(root, "index.html"), page(""));
+    await checkCss(/[.]p-4\s*[{]/, old);
+    // The old file can be safely removed once Bun no longer imports it.
+    await rm(join(root, "leaf.ts"));
+
+    await writeFile(join(root, "leaf.ts"), 'console.log("flex");');
+    await writeFile(join(root, "index.html"), page(leafEntrypoint));
+    await checkCss(replacement, old);
   } finally {
-    server.stop(true);
+    server.kill();
+    await server.exited;
+    await rm(root, { recursive: true, force: true });
   }
-});
+}, 15_000);
+
+async function checkEventually(check: () => Promise<void>): Promise<void> {
+  const until = Date.now() + 3_000;
+  for (;;) {
+    try {
+      await check();
+      return;
+    } catch (error) {
+      if (Date.now() >= until) throw error;
+      await Bun.sleep(25);
+    }
+  }
+}
 
 test("does not require bundler entrypoints in Bun's serve lifecycle", () => {
   type SetupBuild = Parameters<NonNullable<ReturnType<typeof windrust>["setup"]>>[0];

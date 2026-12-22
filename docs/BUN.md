@@ -116,8 +116,11 @@ export default windrust({
   are resolved from the process working directory. Bun's own build entrypoints take
   precedence. The plugin retains existing sources if it cannot trace a complete
   graph, for example when a dependency's loader is owned by another plugin.
-  If a Bun HMR update rebuilds only a script and does not reload virtual CSS,
-  the browser still receives Bun's cached CSS until a fresh build.
+  Bun may rebuild a script without running the virtual stylesheet loader. In that
+  case a browser refresh can still receive Bun's cached CSS, and the bundler plugin
+  has no public hook to invalidate it. Save an edit to the HTML route that links
+  `windrust` or restart the dev server to rebuild the stylesheet. This also applies
+  when changes add new utility classes, not only when they remove old ones.
 - Authored CSS can use `@apply`. Stylesheet `@plugin` and `@source` directives fail
   with diagnostics rather than doing nothing. Merge declarative plugin definitions
   into the compiler config and import source files for discovery, or use the CLI

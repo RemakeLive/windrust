@@ -134,7 +134,10 @@ Named relational `<state>` values resolve through the registered pseudo-variant 
 example `not-disabled` or `in-focus`); arbitrary forms use bracketed selectors. Width variants use
 `min-<breakpoint>`, `max-<breakpoint>`, `min-[<length>]`, and `max-[<length>]`. Maximum-width
 variants use modern CSS range syntax (`width < ...`) so fractional breakpoint subtraction is not
-hard-coded. Container-query variants use `cq-<breakpoint>`, `cq-max-<breakpoint>`, `cq-[<length>]`,
+hard-coded. Negative viewport breakpoint values are valid under
+[Media Queries Level 4](https://www.w3.org/TR/mediaqueries-4/#false-in-the-negative-range):
+a minimum below zero can match, whereas a maximum below zero cannot. WindRust
+preserves those values for the browser to evaluate. Container-query variants use `cq-<breakpoint>`, `cq-max-<breakpoint>`, `cq-[<length>]`,
 and `cq-max-[<length>]`; appending `/<container-name>` emits a named `@container` query. The compact
 `@<breakpoint>/<name>`, `@max-<breakpoint>/<name>`, `@[<length>]/<name>`, and
 `@max-[<length>]/<name>` spellings are accepted aliases. Responsive ordering combines the width constraints in a variant chain into an effective
