@@ -545,7 +545,10 @@ pub fn apply_candidate_at_offset(input: &str, offset: u32) -> Option<ApplyCandid
         return None;
     }
 
-    let (mut start, mut end, mut in_style_rule) = (0, input.len(), false);
+    // The BOM is not part of the first prelude. Start after it without shifting
+    // the caller's byte offset or the spans returned by the stylesheet parser.
+    let bom_len = if input.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let (mut start, mut end, mut in_style_rule) = (bom_len, input.len(), false);
     while start <= target && target < end {
         let item_end = match next_boundary(input, start, end).ok()? {
             Boundary::Semicolon { end: item_end } => item_end,
@@ -2954,6 +2957,21 @@ mod tests {
 
         let css = output.css();
         assert!(css.contains(".b{display:flex;}"), "{css}");
+    }
+
+    #[test]
+    fn apply_lookup_ignores_leading_bom_without_shifting_candidate_spans() {
+        let source = "\u{feff}@media (min-width: 30rem) { .card { @apply flex; } }";
+        let start = u32::try_from(source.find("flex").unwrap()).unwrap();
+        let end = start + 4;
+        for offset in start..end {
+            let candidate = super::apply_candidate_at_offset(source, offset).unwrap();
+            assert_eq!(candidate.raw(), "flex");
+            assert_eq!(candidate.span(), Span::new(start, end).unwrap());
+        }
+        for offset in [0, 1, 2, start - 1, end] {
+            assert!(super::apply_candidate_at_offset(source, offset).is_none());
+        }
     }
 
     #[test]
