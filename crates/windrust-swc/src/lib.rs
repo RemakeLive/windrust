@@ -23,10 +23,10 @@ use std::{
 use swc_common::{sync::Lrc, BytePos, FileName, SourceMap, Span as SwcSpan, Spanned};
 use swc_ecma_ast::{
     ArrowExpr, BinaryOp, BlockStmt, CallExpr, Callee, CatchClause, ClassDecl, Constructor, Expr,
-    FnDecl, FnExpr, ForInStmt, ForOfStmt, ForStmt, Function, ImportDecl, ImportSpecifier, JSXAttr,
-    JSXAttrName, JSXAttrOrSpread, JSXAttrValue, JSXExpr, Lit, MemberProp, ObjectPatProp,
-    ParamOrTsParamProp, Pat, Program, Prop, PropName, PropOrSpread, Str, Tpl, TsParamPropParam,
-    VarDecl, VarDeclKind,
+    FnDecl, FnExpr, ForInStmt, ForOfStmt, ForStmt, Function, IdentName, ImportDecl,
+    ImportSpecifier, JSXAttr, JSXAttrName, JSXAttrOrSpread, JSXAttrValue, JSXExpr, Lit, MemberProp,
+    ObjectPatProp, ParamOrTsParamProp, Pat, Program, Prop, PropName, PropOrSpread, Str, Tpl,
+    TsParamPropParam, VarDecl, VarDeclKind,
 };
 use swc_ecma_parser::{lexer::Lexer, EsSyntax, Parser, StringInput, Syntax, TsSyntax};
 use swc_ecma_visit::{Visit, VisitWith};
@@ -914,6 +914,7 @@ fn is_class_attribute_name(name: &str) -> bool {
 
 #[derive(Clone, Copy)]
 enum ClassLiteral<'a> {
+    Identifier(&'a IdentName),
     Str(&'a Str),
     Template(&'a Tpl),
 }
@@ -921,6 +922,7 @@ enum ClassLiteral<'a> {
 impl ClassLiteral<'_> {
     fn span(self) -> SwcSpan {
         match self {
+            Self::Identifier(value) => value.span,
             Self::Str(value) => value.span,
             Self::Template(template) => template.span,
         }
@@ -928,6 +930,7 @@ impl ClassLiteral<'_> {
 
     fn content(self) -> Option<String> {
         match self {
+            Self::Identifier(value) => Some(value.sym.to_string()),
             Self::Str(value) => value.value.as_str().map(ToOwned::to_owned),
             Self::Template(template) => {
                 let mut content = String::new();
@@ -977,6 +980,39 @@ fn jsx_spread_class_values(expression: &Expr) -> impl Iterator<Item = &Expr> {
         };
         name.filter(|name| is_class_attribute_name(name)).map(|_| property.value.as_ref())
     })
+}
+
+/// Finds statically visible identifier keys in class-valued Vue template object expressions.
+///
+/// Ranges refer to byte offsets in the original binding. Malformed expressions are ignored
+/// so callers may continue extracting other template attributes.
+pub fn vue_class_identifier_ranges(binding: &str) -> Vec<std::ops::Range<usize>> {
+    let wrapped = format!("({binding})");
+    let Ok((program, base)) = parse_program(&wrapped, SourceKind::TypeScript) else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::new();
+    for statement in vue::top_level_statements(&program) {
+        let swc_ecma_ast::Stmt::Expr(statement) = statement else { continue };
+        visit_class_literals(
+            &statement.expr,
+            ObjectClasses::Keys,
+            ClassPosition::Value,
+            0,
+            &mut |literal| {
+                if let ClassLiteral::Identifier(identifier) = literal {
+                    let Some(start) = identifier.span.lo.0.checked_sub(base.0 + 1) else { return };
+                    let Some(end) = identifier.span.hi.0.checked_sub(base.0 + 1) else { return };
+                    let range = start as usize..end as usize;
+                    // Do not use escaped identifier spellings as literal class names.
+                    if binding.get(range.clone()) == Some(identifier.sym.as_ref()) {
+                        ranges.push(range);
+                    }
+                }
+            },
+        );
+    }
+    ranges
 }
 
 #[derive(Clone, Copy)]
@@ -1053,11 +1089,11 @@ fn visit_class_literals<'a>(
                 let PropOrSpread::Prop(property) = property else { continue };
                 let Prop::KeyValue(property) = property.as_ref() else { continue };
                 match objects {
-                    ObjectClasses::Keys => {
-                        if let PropName::Str(key) = &property.key {
-                            visit(ClassLiteral::Str(key));
-                        }
-                    }
+                    ObjectClasses::Keys => match &property.key {
+                        PropName::Str(key) => visit(ClassLiteral::Str(key)),
+                        PropName::Ident(key) => visit(ClassLiteral::Identifier(key)),
+                        _ => {}
+                    },
                     ObjectClasses::Values => {
                         visit_class_literals(&property.value, objects, position, depth + 1, visit)
                     }
@@ -1085,7 +1121,10 @@ impl Visit for CandidateVisitor<'_> {
             for argument in &node.args {
                 let position = ClassPosition::for_argument(argument.spread.is_some());
                 visit_class_literals(&argument.expr, objects, position, 0, &mut |literal| {
-                    let result = self.add_literal(literal.span(), true);
+                    let result = self.add_literal(
+                        literal.span(),
+                        !matches!(literal, ClassLiteral::Identifier(_)),
+                    );
                     self.record_error(result);
                 });
             }
@@ -1676,6 +1715,14 @@ mod tests {
     fn escaped_backslashes_and_direct_jsx_attributes_keep_literal_escape_text() {
         assert_eq!(raws(r#"clsx("p-4\\np-8")"#, SourceKind::JavaScript), vec![r"p-4\\np-8"]);
         assert_eq!(raws(r#"<div className="p-4\np-8" />"#, SourceKind::Jsx), vec![r"p-4\np-8"]);
+    }
+
+    #[test]
+    fn class_helpers_extract_identifier_keys_only_for_key_style_objects() {
+        assert_eq!(
+            raws("clsx({active: flag, hidden: false}); twMerge({ignored: flag}); cva({variant: 'flex'});", SourceKind::JavaScript),
+            ["active", "hidden", "flex"],
+        );
     }
 
     #[test]

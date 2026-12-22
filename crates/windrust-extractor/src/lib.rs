@@ -1,7 +1,7 @@
 //! Conservative static candidate extraction for template and class-helper source.
 //!
 //! This crate narrows the language-agnostic scanner to contexts where a candidate is statically
-//! visible: quoted `class`/`className` attributes and framework template literals. The default
+//! visible: static `class`/`className` attributes and framework template literals. The default
 //! `script-extraction` feature uses a JavaScript parser to extract known class helper calls and
 //! resolve Vue script-setup literals without evaluating user code. Disable default features for
 //! template and text extraction without a JavaScript parser.
@@ -215,6 +215,14 @@ fn extract_source(
     let mut ranges = template.classes;
     for binding in &template.vue_bindings {
         ranges.extend(string_ranges(source.as_bytes(), binding.start, binding.end));
+        #[cfg(feature = "script-extraction")]
+        if let Some(expression) = source.get(binding.clone()) {
+            ranges.extend(
+                windrust_swc::vue_class_identifier_ranges(expression)
+                    .into_iter()
+                    .map(|range| binding.start + range.start..binding.start + range.end),
+            );
+        }
     }
 
     let mut candidates = Vec::new();
@@ -491,7 +499,10 @@ fn template_regions(
             if let Some(close) = raw_element_close(name) {
                 let closing = close.find_at(source, cursor);
                 #[cfg(feature = "script-extraction")]
-                if is_script && script.executable {
+                if is_script
+                    && script.executable
+                    && (framework != Framework::Vue || script.supported_lang)
+                {
                     let body_end = closing.as_ref().map_or(bytes.len(), regex::Match::start);
                     regions.scripts.push(ScriptRegion {
                         body: cursor..body_end,
@@ -526,6 +537,7 @@ fn astro_template_start(source: &str) -> usize {
 
 struct ScriptAttributes {
     executable: bool,
+    supported_lang: bool,
     setup: bool,
     tsx: Option<bool>,
 }
@@ -539,7 +551,8 @@ fn read_attributes(
 ) -> (usize, bool, ScriptAttributes) {
     let bytes = source.as_bytes();
     let mut cursor = start;
-    let mut script = ScriptAttributes { executable: true, setup: false, tsx: None };
+    let mut script =
+        ScriptAttributes { executable: true, supported_lang: true, setup: false, tsx: None };
     while cursor < bytes.len() {
         cursor = skip_while(bytes, cursor, |byte| byte.is_ascii_whitespace());
         match bytes.get(cursor) {
@@ -575,14 +588,22 @@ fn read_attributes(
         };
         if name.eq_ignore_ascii_case(b"type") || name.eq_ignore_ascii_case(b"lang") {
             let value = match &value {
-                AttributeValue::Quoted(range) => &source[range.clone()],
+                AttributeValue::Quoted(range) | AttributeValue::Unquoted(range) => {
+                    &source[range.clone()]
+                }
                 _ => &source[value_start..next.min(source.len())],
             };
             if name.eq_ignore_ascii_case(b"type") {
                 script.executable = is_javascript_type(value);
             } else {
-                script.tsx =
-                    Some(value.eq_ignore_ascii_case("jsx") || value.eq_ignore_ascii_case("tsx"));
+                let value = value.trim();
+                let jsx = ["jsx", "tsx"].iter().any(|lang| value.eq_ignore_ascii_case(lang));
+                script.tsx = Some(jsx);
+                script.supported_lang = value.is_empty()
+                    || jsx
+                    || ["js", "ts", "javascript", "typescript"]
+                        .iter()
+                        .any(|lang| value.eq_ignore_ascii_case(lang));
             }
         }
         if !closing {
@@ -614,6 +635,7 @@ fn is_javascript_type(value: &str) -> bool {
 
 enum AttributeValue {
     Quoted(Range<usize>),
+    Unquoted(Range<usize>),
     Expression(Range<usize>),
     Other,
 }
@@ -631,12 +653,19 @@ fn attribute_value(bytes: &[u8], cursor: usize) -> (AttributeValue, usize) {
             Some(end) => (AttributeValue::Expression(cursor + 1..end), end + 1),
             None => (AttributeValue::Other, bytes.len()),
         },
-        _ => (
-            AttributeValue::Other,
-            skip_while(bytes, cursor, |byte| {
+        _ => {
+            let end = skip_while(bytes, cursor, |byte| {
                 !byte.is_ascii_whitespace() && !matches!(byte, b'<' | b'>')
-            }),
-        ),
+            });
+            let value = &bytes[cursor..end];
+            if value.is_empty()
+                || value.iter().any(|byte| matches!(byte, b'\'' | b'"' | b'`' | b'='))
+            {
+                (AttributeValue::Other, end)
+            } else {
+                (AttributeValue::Unquoted(cursor..end), end)
+            }
+        }
     }
 }
 
@@ -667,13 +696,45 @@ fn record_attribute(
                 }
             }
         }
+        AttributeValue::Unquoted(contents) if is_static_class_attribute(name) => {
+            if source.get(contents.clone()).is_some_and(|value| !value.contains("${")) {
+                regions.classes.push(contents);
+            }
+        }
         AttributeValue::Expression(contents)
             if framework == Framework::Astro && name.eq_ignore_ascii_case(b"class:list") =>
         {
             regions.classes.extend(string_ranges(source.as_bytes(), contents.start, contents.end));
         }
+        AttributeValue::Expression(contents)
+            if framework != Framework::Vue && is_static_class_attribute(name) =>
+        {
+            if let Some(range) = direct_static_string(source.as_bytes(), contents) {
+                regions.classes.push(range);
+            }
+        }
         _ => {}
     }
+}
+
+fn direct_static_string(bytes: &[u8], contents: Range<usize>) -> Option<Range<usize>> {
+    let start = skip_while(bytes, contents.start, |byte| byte.is_ascii_whitespace());
+    if start >= contents.end {
+        return None;
+    }
+    let quote = *bytes.get(start)?;
+    if !matches!(quote, b'\'' | b'"' | b'`') {
+        return None;
+    }
+    let end = quoted_end(bytes, start + 1, quote)?;
+    if end >= contents.end
+        || skip_while(bytes, end + 1, |byte| byte.is_ascii_whitespace()) < contents.end
+    {
+        return None;
+    }
+    let value = &bytes[start + 1..end];
+    (!value.contains(&b'\\') && !value.windows(2).any(|pair| pair == b"${"))
+        .then_some(start + 1..end)
 }
 
 fn is_static_class_attribute(name: &[u8]) -> bool {
@@ -737,13 +798,31 @@ fn is_void_element(name: &[u8]) -> bool {
 fn raw_element_close(name: &[u8]) -> Option<&'static Regex> {
     static SCRIPT: OnceLock<Regex> = OnceLock::new();
     static STYLE: OnceLock<Regex> = OnceLock::new();
-    if name.eq_ignore_ascii_case(b"script") {
-        Some(SCRIPT.get_or_init(|| Regex::new(r"(?i)</script\s*>").expect("valid script end")))
-    } else if name.eq_ignore_ascii_case(b"style") {
-        Some(STYLE.get_or_init(|| Regex::new(r"(?i)</style\s*>").expect("valid style end")))
-    } else {
-        None
-    }
+    static TEXTAREA: OnceLock<Regex> = OnceLock::new();
+    static TITLE: OnceLock<Regex> = OnceLock::new();
+    static XMP: OnceLock<Regex> = OnceLock::new();
+    static IFRAME: OnceLock<Regex> = OnceLock::new();
+    static NOEMBED: OnceLock<Regex> = OnceLock::new();
+    static NOFRAMES: OnceLock<Regex> = OnceLock::new();
+
+    let (tag, cache) = [
+        ("script", &SCRIPT),
+        ("style", &STYLE),
+        ("textarea", &TEXTAREA),
+        ("title", &TITLE),
+        ("xmp", &XMP),
+        ("iframe", &IFRAME),
+        ("noembed", &NOEMBED),
+        ("noframes", &NOFRAMES),
+    ]
+    .into_iter()
+    .find(|(tag, _)| name.eq_ignore_ascii_case(tag.as_bytes()))?;
+    Some(cache.get_or_init(|| {
+        // An appropriate HTML end tag can have attributes or a stray slash.
+        // Match the tag-name boundary and do not stop at a quoted '>'.
+        Regex::new(&format!(r#"(?i-u:</{tag})(?:>|[\t\n\x0c\r /](?:[^>"']|"[^"]*"|'[^']*')*>)"#))
+            .expect("known raw element names")
+    }))
 }
 
 fn js_comment_end(bytes: &[u8], start: usize) -> Option<usize> {
@@ -869,6 +948,57 @@ mod tests {
             .into_iter()
             .map(|candidate| candidate.raw())
             .collect()
+    }
+
+    #[test]
+    fn raw_and_rcdata_elements_skip_tag_lookalikes_and_recover_end_tags() {
+        let source = r#"<textarea><span class="p-99"></textareax><b class="m-99"></textarea invalid="a>b">
+            <title><div class="gap-99"></title/><script></ScRiPt junk><style></style  junk>
+            <iframe><i class="z-99"></iframe><div class="p-4">"#;
+        assert_eq!(raws(source), ["p-4"]);
+    }
+
+    #[test]
+    fn extracts_unquoted_classes_and_direct_braced_literals_only() {
+        for framework in [Framework::Html, Framework::Vue, Framework::Svelte, Framework::Astro] {
+            let source = r#"<div class=p-4 id=hidden><div class=p-6></div>"#;
+            let candidates = extract_for_framework(source, framework).unwrap();
+            assert_eq!(
+                candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>(),
+                ["p-4", "p-6"]
+            );
+        }
+        let source = r#"<main className={ "flex p-4" }><div class={`grid`} /><div className={pick("hidden")} /></main>"#;
+        assert_eq!(raws(source), ["flex", "p-4", "grid"]);
+    }
+
+    #[cfg(feature = "script-extraction")]
+    #[test]
+    fn vue_skips_unknown_script_languages_but_keeps_template_classes() {
+        for attributes in
+            ["setup lang=coffee", "lang='coffee' type='module'", "type='module' lang='coffee'"]
+        {
+            let source = format!(
+                r#"<script {attributes}>alert 'not JS' -></script><template><div class="p-4"></div></template>"#
+            );
+            let candidates = extract_for_framework(&source, Framework::Vue).unwrap();
+            assert_eq!(
+                candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>(),
+                ["p-4"]
+            );
+        }
+    }
+
+    #[cfg(feature = "script-extraction")]
+    #[test]
+    fn vue_static_template_class_object_keys_do_not_require_script_setup() {
+        let source =
+            r#"<div :class="[ { active: selected, hidden: !flag }, use({ ignored: flag }) ]" />"#;
+        let candidates = extract_for_framework(source, Framework::Vue).unwrap();
+        assert_eq!(
+            candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>(),
+            ["active", "hidden"]
+        );
     }
 
     #[test]

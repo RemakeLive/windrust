@@ -3,9 +3,9 @@ use std::ops::Range;
 
 use swc_common::{BytePos, Span};
 use swc_ecma_ast::{
-    ArrowExpr, ArrowFunctionBody, BinaryOp, CallExpr, Callee, Class, Decl, Expr, Function,
+    ArrowExpr, ArrowFunctionBody, BinaryOp, CallExpr, Callee, Class, Decl, Expr, ForHead, Function,
     ImportSpecifier, Lit, MemberProp, ModuleDecl, ModuleItem, Pat, Program, Prop, PropName,
-    PropOrSpread, Stmt, TsModuleDecl, VarDecl, VarDeclKind,
+    PropOrSpread, Stmt, TsModuleDecl, VarDecl, VarDeclKind, VarDeclOrExpr,
 };
 
 use swc_ecma_visit::{Visit, VisitWith};
@@ -176,6 +176,7 @@ impl VueImports {
         let mut imports = Self::default();
         for statement in top_level_statements(program) {
             collect_local_declarations(std::slice::from_ref(statement), &mut imports.blocked);
+            statement.visit_with(&mut HoistedVars(&mut imports.blocked));
         }
         let Program::Module(module) = program else { return imports };
         for item in &module.body {
@@ -255,6 +256,7 @@ impl<'s> Resolver<'s> {
                 let name = namespace.sym.as_ref();
                 if self.is_local(name)
                     || self.declarations.contains_key(name)
+                    || self.imports.blocked.contains(name)
                     || !self.imports.namespaces.contains(name)
                 {
                     return None;
@@ -622,6 +624,31 @@ impl<'s> Resolver<'s> {
                 }
             }
             Stmt::Block(block) => self.visit_block(&block.stmts, None, depth + 1, from_script),
+            Stmt::While(statement) => self.visit_return(&statement.body, depth + 1, from_script),
+            Stmt::DoWhile(statement) => self.visit_return(&statement.body, depth + 1, from_script),
+            Stmt::Labeled(statement) => self.visit_return(&statement.body, depth + 1, from_script),
+            Stmt::For(statement) => self.visit_loop_body(
+                match &statement.init {
+                    Some(VarDeclOrExpr::VarDecl(declaration)) => Some(declaration),
+                    _ => None,
+                },
+                &statement.body,
+                depth + 1,
+                from_script,
+            ),
+            Stmt::ForIn(statement) => self.visit_loop_body(
+                loop_declaration(&statement.left),
+                &statement.body,
+                depth + 1,
+                from_script,
+            ),
+            Stmt::ForOf(statement) => self.visit_loop_body(
+                loop_declaration(&statement.left),
+                &statement.body,
+                depth + 1,
+                from_script,
+            ),
+
             Stmt::Switch(statement) => {
                 let mut locals = BTreeSet::new();
                 for case in &statement.cases {
@@ -650,6 +677,26 @@ impl<'s> Resolver<'s> {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn visit_loop_body(
+        &mut self,
+        declaration: Option<&VarDecl>,
+        body: &Stmt,
+        depth: usize,
+        from_script: bool,
+    ) {
+        if let Some(declaration) = declaration.filter(|var| var.kind != VarDeclKind::Var) {
+            let mut locals = BTreeSet::new();
+            for binding in &declaration.decls {
+                collect_pattern_names(&binding.name, &mut locals);
+            }
+            self.local_scopes.push(locals);
+            self.visit_return(body, depth, from_script);
+            self.local_scopes.pop();
+        } else {
+            self.visit_return(body, depth, from_script);
         }
     }
 
@@ -745,6 +792,13 @@ impl Visit for HoistedVars<'_> {
     fn visit_ts_module_decl(&mut self, _: &TsModuleDecl) {}
 }
 
+fn loop_declaration(head: &ForHead) -> Option<&VarDecl> {
+    match head {
+        ForHead::VarDecl(declaration) => Some(declaration),
+        _ => None,
+    }
+}
+
 fn collect_local_declarations(statements: &[Stmt], names: &mut BTreeSet<String>) {
     for statement in statements {
         match statement {
@@ -807,7 +861,7 @@ fn declarations(program: &Program) -> BTreeMap<&str, Binding<'_>> {
     declarations
 }
 
-fn top_level_statements(program: &Program) -> Box<dyn Iterator<Item = &Stmt> + '_> {
+pub(super) fn top_level_statements(program: &Program) -> Box<dyn Iterator<Item = &Stmt> + '_> {
     match program {
         Program::Script(script) => Box::new(script.body.iter()),
         Program::Module(module) => Box::new(module.body.iter().filter_map(|item| item.as_stmt())),
@@ -965,6 +1019,43 @@ mod tests {
         .unwrap();
         let values = ranges.iter().map(|range| &script[range.clone()]).collect::<Vec<_>>();
         assert_eq!(values, ["flex", "grid", "p-4", "m-2"]);
+    }
+
+    #[test]
+    fn module_scope_hoisted_var_blocks_vue_helpers() {
+        let script = r#"
+            import { ref as r } from 'vue';
+            import * as Vue from 'vue';
+            if (flag) { var r = other; }
+            { var {Vue} = other; }
+            { let ref = other; }
+            function nested() { var ref = other; }
+            const named = r('p-99');
+            const namespace = Vue.ref('m-99');
+            const builtin = ref('grid');
+        "#;
+        let ranges = vue_class_literal_ranges(script, ["[named, namespace, builtin]"]).unwrap();
+        assert_eq!(ranges.iter().map(|range| &script[range.clone()]).collect::<Vec<_>>(), ["grid"]);
+    }
+
+    #[test]
+    fn resolves_loop_and_label_returns_with_lexical_header_scope() {
+        let script = r#"
+            function classes() {
+                outer: while (enabled) { return 'p-4'; }
+                do { return 'm-2'; } while (flag);
+                for (;;) { return 'gap-2'; }
+                for (const ref of list) { return ref('p-99'); }
+                for (const key in map) { return 'flex'; }
+                for (let ref = other;;) { return ref('m-99'); }
+                return ref('grid');
+            }
+        "#;
+        let ranges = vue_class_literal_ranges(script, ["classes()"]).unwrap();
+        assert_eq!(
+            ranges.iter().map(|range| &script[range.clone()]).collect::<Vec<_>>(),
+            ["p-4", "m-2", "gap-2", "flex", "grid"]
+        );
     }
 
     #[test]
