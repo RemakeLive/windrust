@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    cell::{Ref, RefCell},
     collections::{BTreeMap, BTreeSet},
     env,
     error::Error,
@@ -952,6 +953,11 @@ struct StylesheetSnapshot {
     files: BTreeMap<PathBuf, StylesheetFile>,
     referenced: BTreeSet<PathBuf>,
     restricted_dependencies: BTreeMap<PathBuf, PathBuf>,
+    // Authored composition depends on this snapshot and active configuration,
+    // not on the candidates discovered in other source files.
+    authored_output: RefCell<Option<AuthoredStylesheetOutput>>,
+    #[cfg(test)]
+    authored_transforms: std::cell::Cell<usize>,
 }
 
 impl StylesheetSnapshot {
@@ -975,6 +981,9 @@ impl StylesheetSnapshot {
             files: BTreeMap::new(),
             referenced: BTreeSet::new(),
             restricted_dependencies: BTreeMap::new(),
+            authored_output: RefCell::new(None),
+            #[cfg(test)]
+            authored_transforms: std::cell::Cell::new(0),
         };
         for path in paths.into_iter().filter(|path| is_stylesheet(path)) {
             snapshot.load_file(&path)?;
@@ -1021,6 +1030,17 @@ impl StylesheetSnapshot {
                 .collect();
         }
         Ok(snapshot)
+    }
+
+    fn authored_output(&self, compiler: &mut Compiler) -> Ref<'_, AuthoredStylesheetOutput> {
+        if self.authored_output.borrow().is_none() {
+            #[cfg(test)]
+            self.authored_transforms.set(self.authored_transforms.get() + 1);
+            self.authored_output.replace(Some(transform_authored_stylesheets(compiler, self)));
+        }
+        Ref::map(self.authored_output.borrow(), |output| {
+            output.as_ref().expect("stylesheet output was initialized")
+        })
     }
 
     fn resolved_dependencies_changed(&self) -> bool {
@@ -1228,6 +1248,7 @@ fn reload_config(
     snapshot: &StylesheetSnapshot,
 ) -> Result<(), CliError> {
     compiler.replace_config(load_compiler_config(options, snapshot)?);
+    snapshot.authored_output.replace(None);
     Ok(())
 }
 
@@ -1386,7 +1407,7 @@ fn emit_inner(
     watch: bool,
 ) -> Result<bool, CliError> {
     let result = compiler.build();
-    let stylesheet = transform_authored_stylesheets(compiler, snapshot);
+    let stylesheet = snapshot.authored_output(compiler);
     let failed = result
         .diagnostics()
         .iter()
@@ -2498,6 +2519,77 @@ mod tests {
         let root = std::env::temp_dir().join(format!("windrust-cli-{name}-{suffix}"));
         fs::create_dir_all(&root).expect("test directory is created");
         root
+    }
+
+    #[test]
+    fn watch_reuses_authored_output_until_configuration_or_reference_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let stylesheet = root.join("style.css");
+        let reference = root.join("recipe.css");
+        let source = root.join("index.html");
+        let config = root.join("windrust.json");
+        let output = root.join("out.css");
+        fs::write(&stylesheet, r#"@reference "./recipe.css"; .page { @apply recipe; }"#).unwrap();
+        fs::write(&reference, ".recipe { @apply bg-brand; }").unwrap();
+        fs::write(&config, r#"{"theme":{"colors":{"brand":"red"}}}"#).unwrap();
+        fs::write(&source, r#"<div class="flex"></div>"#).unwrap();
+
+        let mut options = watch_test_options(root, output.clone());
+        options.config = Some(config.clone());
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        let mut compiler = super::make_compiler(&options, &snapshot).unwrap();
+        let mut known = BTreeMap::new();
+        assert!(
+            refresh_sources(&mut compiler, &snapshot.inputs, Some(&output), &mut known).unwrap()
+        );
+        assert!(super::emit_watch(&mut compiler, &options, &snapshot).unwrap());
+        assert_eq!(snapshot.authored_transforms.get(), 1);
+        assert!(fs::read_to_string(&output).unwrap().contains(".page{background-color:red;}"));
+
+        let event = |path| Event::new(EventKind::Any).add_path(path);
+        fs::write(&source, r#"<div class="grid"></div>"#).unwrap();
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[event(source)],
+            &options,
+            &mut known,
+            &snapshot,
+            false
+        )
+        .unwrap());
+        assert_eq!(snapshot.authored_transforms.get(), 1);
+        let css = fs::read_to_string(&output).unwrap();
+        assert!(css.contains(".page{background-color:red;}"));
+        assert!(css.contains(".grid{display:grid;}"));
+        assert!(!css.contains(".flex{"));
+
+        fs::write(&config, r#"{"theme":{"colors":{"brand":"blue"}}}"#).unwrap();
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[event(config)],
+            &options,
+            &mut known,
+            &snapshot,
+            false
+        )
+        .unwrap());
+        assert_eq!(snapshot.authored_transforms.get(), 2);
+        assert!(fs::read_to_string(&output).unwrap().contains(".page{background-color:blue;}"));
+
+        fs::write(&reference, ".recipe { @apply block; }").unwrap();
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[event(reference)],
+            &options,
+            &mut known,
+            &snapshot,
+            true
+        )
+        .unwrap());
+        assert_eq!(snapshot.authored_transforms.get(), 1);
+        assert!(fs::read_to_string(&output).unwrap().contains(".page{display:block;}"));
     }
 
     #[test]
