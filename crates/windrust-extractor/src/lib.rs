@@ -326,7 +326,8 @@ fn extract_source<'source>(
         let Some(region) = source.get(range.clone()) else { continue };
         let decoded = html_attribute.then(|| decode_html_attribute(region));
         let scan = decoded.as_ref().map_or(region, |decoded| decoded.text());
-        if scan != region {
+        let normalized = scan != region;
+        if normalized {
             if let Some(regions) = decoded_regions.as_mut() {
                 regions.push(range.clone());
             }
@@ -339,8 +340,8 @@ fn extract_source<'source>(
             // A browser class word must be bounded by ASCII whitespace. The
             // broader scanner can otherwise emit fragments around decoded
             // punctuation or Unicode spaces which are not HTML delimiters.
-            if scan != region
-                && (scan[..start].bytes().next_back().is_some_and(|byte| !is_html_space(byte))
+            if normalized
+                && ((start > 0 && !is_html_space(scan.as_bytes()[start - 1]))
                     || scan.as_bytes().get(end).is_some_and(|&byte| !is_html_space(byte))
                     || token.raw().bytes().any(is_html_space))
             {
@@ -364,8 +365,8 @@ fn extract_source<'source>(
                     continue;
                 }
             }
-            if let Some(decoded) = &decoded {
-                let offsets = token.span().start() as usize..token.span().end() as usize;
+            if let Some(decoded) = decoded.as_ref().filter(|_| normalized) {
+                let offsets = start..end;
                 let Some(original) = decoded.source_range(offsets) else { continue };
                 let Some(raw) = region.get(original.clone()) else { continue };
                 let Some(local_span) = Span::new(original.start as u32, original.end as u32) else {
@@ -384,8 +385,7 @@ fn extract_source<'source>(
                     candidates.push(candidate);
                 }
             } else if let Some(span) = translate_span(token.span(), range.start) {
-                let offsets = token.span().start() as usize..token.span().end() as usize;
-                if let Some(raw) = region.get(offsets).filter(|_| seen.insert(span)) {
+                if let Some(raw) = region.get(start..end).filter(|_| seen.insert(span)) {
                     candidates.push(ExtractedCandidate::new(raw, span));
                 }
             }
