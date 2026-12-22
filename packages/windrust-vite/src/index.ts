@@ -76,7 +76,7 @@ export interface WindRustVitePlugin {
   load(id: string): string | undefined;
   transform(this: VitePluginContext, code: string, id: string): Promise<ViteTransformResult | null>;
   handleHotUpdate(context: ViteHotUpdateContext): Promise<readonly ViteModule[]>;
-  watchChange(id: string, change: ViteWatchChange): void;
+  watchChange(id: string, change: ViteWatchChange): void | Promise<void>;
 }
 
 /** Options for the Vite adapter. */
@@ -114,6 +114,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
   };
 
   const sourceContents = new Map<string, string>();
+  const querySources = new Map<string, object>();
   let cachedBuild: BuildResult | undefined;
   let reportedWarnings = new Set<string>();
 
@@ -131,6 +132,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
       cachedBuild = undefined;
     }
     sourceContents.delete(id);
+    querySources.delete(id);
   };
 
   const buildCss = (logger?: { warn(message: string): void; error(message: string): void }): string => {
@@ -159,6 +161,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
     compiler?.dispose();
     compiler = undefined;
     sourceContents.clear();
+    querySources.clear();
     vueSources.clear();
     cachedBuild = undefined;
     reportedWarnings.clear();
@@ -189,6 +192,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
       for await (const file of vueFiles(root, excludedDirectories)) {
         if (shouldInclude(file)) {
           const id = normalizeModuleId(file);
+          querySources.delete(id);
           updateSource(id, await readFile(file, "utf8"));
           nextVueSources.add(id);
           this.addWatchFile(file);
@@ -246,6 +250,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
         return null;
       }
       if (!/[?#]/.test(id)) {
+        querySources.delete(normalizedId);
         updateSource(normalizedId, code);
       } else {
         // Query transforms may contain generated code. Register the authored file
@@ -265,6 +270,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
         }
         this.addWatchFile?.(normalizedId);
         updateSource(normalizedId, authored);
+        querySources.set(normalizedId, {});
       }
       if (serving) {
         buildCss(this);
@@ -294,10 +300,24 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
       }
       return context.modules;
     },
-    watchChange(id: string, change: ViteWatchChange): void {
+    async watchChange(id: string, change: ViteWatchChange): Promise<void> {
       const normalizedId = normalizeModuleId(id);
       if (change.event === "delete" && shouldInclude(normalizedId)) {
         removeSource(normalizedId);
+      } else if (!serving && querySources.has(normalizedId)) {
+        // Rollup may reuse query transforms on rebuild, but the fallback source
+        // is the on-disk file and must refresh before building virtual CSS.
+        const revision = {};
+        querySources.set(normalizedId, revision);
+        const authored = await readProjectSource(root, normalizedId, excludedDirectories);
+        if (querySources.get(normalizedId) !== revision) {
+          return;
+        }
+        if (authored === undefined) {
+          removeSource(normalizedId);
+        } else {
+          updateSource(normalizedId, authored);
+        }
       }
     }
   };

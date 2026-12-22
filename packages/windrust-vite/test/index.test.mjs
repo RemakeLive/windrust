@@ -848,8 +848,58 @@ test("query fallback stays in the project, ignores transport queries and keeps t
   await transform("generated", other + "?variant=1");
   assert.deepEqual(updates, []);
   await transform("generated", file + "?variant=1");
+  await writeFile(file, "changed on disk");
+  await plugin.watchChange(file, { event: "update" });
   await transform("primary", file);
+  await writeFile(file, "must not replace primary");
+  await plugin.watchChange(file, { event: "update" });
   await transform("generated", file + "?variant=2");
-  assert.deepEqual(updates, ["on disk", "primary"]);
+  assert.deepEqual(updates, ["on disk", "changed on disk", "primary"]);
   assert.deepEqual(watched, [file.replaceAll("\\", "/")]);
+});
+
+test("a Vite watch rebuild refreshes query-only sources from disk", { timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "windrust-vite-watch-"));
+  const file = join(root, "Card.jsx");
+  const authored = (utility) => `export default <div className="${utility}" />;`;
+  const writes = [];
+  let watcher;
+  t.after(async () => {
+    await watcher?.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await writeFile(file, authored("p-4"));
+  await writeFile(join(root, "main.js"), 'export { default } from "./Card.jsx?variant=1";');
+  class FakeNativeCompiler {
+    updateSource(id, content) {
+      if (id.endsWith("/Card.jsx")) writes.push(content);
+    }
+    build() {
+      return { css: "", diagnostics: [], stats: {
+        sourcesScanned: 0, bytesScanned: 0, candidatesFound: 0, uniqueCandidates: 0,
+        candidatesParsed: 0, cacheHits: 0, rulesGenerated: 0, rulesRemoved: 0
+      }};
+    }
+    dispose() {}
+  }
+  watcher = await build({
+    root, configFile: false, logLevel: "silent", plugins: [windrust({ native: FakeNativeCompiler })],
+    build: {
+      watch: {}, write: false, lib: { entry: "main.js", formats: ["es"] },
+      rollupOptions: { external: ["react/jsx-runtime"] }
+    }
+  });
+  await new Promise((finish, fail) => {
+    let buildCount = 0;
+    watcher.on("event", (event) => {
+      if (event.code === "ERROR") fail(event.error);
+      if (event.code !== "END") return;
+      if (++buildCount === 1) {
+        void writeFile(file, authored("m-8")).catch(fail);
+      } else {
+        finish();
+      }
+    });
+  });
+  assert.deepEqual(writes, [authored("p-4"), authored("m-8")]);
 });
