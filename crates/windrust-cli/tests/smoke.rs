@@ -109,6 +109,54 @@ fn root_and_subcommand_help_exit_successfully_on_stdout() {
 }
 
 #[test]
+fn version_flags_report_the_package_version() {
+    for flag in ["--version", "-V"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_windrust")).arg(flag).output().unwrap();
+        assert!(output.status.success(), "{flag}: {}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim_end(),
+            concat!("windrust ", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn mistyped_commands_report_usage_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_windrust"))
+        .current_dir(root.path())
+        .arg("buld")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("unrecognized subcommand 'buld'"), "{error}");
+    assert!(error.contains("'build'"), "{error}");
+}
+
+#[test]
+fn implicit_build_accepts_paths_and_build_flags() {
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("basic.html"), "<div class=\"flex\"></div>").unwrap();
+
+    let cli = env!("CARGO_BIN_EXE_windrust");
+    for args in [&["src"][..], &["src/basic.html"][..], &["--input", "src"][..]] {
+        let output = Command::new(cli).current_dir(root.path()).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("display:flex;"));
+    }
+    for path in ["missing.html", "./missing-directory"] {
+        let output = Command::new(cli).current_dir(root.path()).arg(path).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(path.trim_start_matches("./")));
+    }
+}
+
+#[test]
 fn negative_utilities_remain_operands_when_followed_by_flags() {
     for command in ["explain", "validate"] {
         let output = Command::new(env!("CARGO_BIN_EXE_windrust"))

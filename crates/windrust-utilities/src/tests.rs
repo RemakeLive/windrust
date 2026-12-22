@@ -155,6 +155,51 @@ fn resolves_reverse_space_and_divide_composition() {
 }
 
 #[test]
+fn divide_uses_axis_specific_widths_and_preserves_explicit_colors() {
+    let registry = UtilityRegistry::default();
+    let theme = Theme::default();
+
+    for raw in [
+        "divide-[2px]",
+        "divide-[_2px_]",
+        "divide-[-2px]",
+        "divide-[thick]",
+        "divide-[calc(2px_+_1px)]",
+    ] {
+        let candidate = parse(raw).expect("valid candidate");
+        let error = resolve(&candidate, &theme, &registry).expect_err("not a divider color");
+        assert_eq!(error.kind(), super::UtilityErrorKind::InvalidValue, "{raw}");
+    }
+
+    for (raw, property, value) in [
+        ("divide-[red]", "border-color", "red"),
+        ("divide-[var(--divider)]", "border-color", "var(--divider)"),
+        ("divide-(--divider)", "border-color", "var(--divider)"),
+        ("divide-[_var(--divider)_]", "border-color", " var(--divider) "),
+        ("divide-[color:var(--divider)]", "border-color", "var(--divider)"),
+        ("divide-(color:--divider)", "border-color", "var(--divider)"),
+        ("divide-dashed", "border-style", "dashed"),
+        (
+            "divide-x-[2px]",
+            "border-left-width",
+            "calc(2px * calc(1 - var(--tw-divide-x-reverse, 0)))",
+        ),
+    ] {
+        let candidate = parse(raw).expect("valid candidate");
+        let resolved = resolve(&candidate, &theme, &registry).expect("supported divider");
+        assert!(resolved.selector().contains("> :not(:last-child) ~ *"), "{raw}");
+        assert!(
+            resolved
+                .declarations()
+                .iter()
+                .any(|decl| decl.property() == property && decl.value() == value),
+            "{raw}: {:?}",
+            resolved.declarations(),
+        );
+    }
+}
+
+#[test]
 fn keyword_space_and_divide_values_remain_outside_calc() {
     let registry = UtilityRegistry::default();
     let theme = Theme::default();

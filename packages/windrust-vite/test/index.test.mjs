@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { build } from "vite";
 
 import { windrust } from "../dist/index.js";
 
@@ -709,3 +713,193 @@ function diagnosticPlugin(command) {
   };
   return { plugin, context, warnings, builds: () => builds };
 }
+
+test("does not reprocess generated virtual CSS as an authored stylesheet", async () => {
+  class FakeNativeCompiler {
+    build() {
+      return { css: ".p-4{padding:1rem}", diagnostics: [], stats: {
+        sourcesScanned: 0, bytesScanned: 0, candidatesFound: 0, uniqueCandidates: 0,
+        candidatesParsed: 0, cacheHits: 0, rulesGenerated: 0, rulesRemoved: 0
+      }};
+    }
+    transformStylesheet() {
+      assert.fail("generated CSS must not pass through the stylesheet compiler");
+    }
+  }
+
+  for (const virtualModuleId of [undefined, "virtual:app.css"]) {
+    const plugin = windrust({ native: FakeNativeCompiler, virtualModuleId });
+    const id = plugin.resolveId(virtualModuleId ?? "virtual:utilitycss.css");
+    assert.ok(id);
+    const css = plugin.load(id);
+    assert.equal(css, ".p-4{padding:1rem}");
+    assert.equal(await plugin.transform(css, id), null);
+  }
+});
+
+test("continues to transform authored virtual CSS from another plugin", async () => {
+  class FakeNativeCompiler {
+    transformStylesheet(id, content, path) {
+      assert.equal(id, "\0virtual:external.css");
+      assert.equal(path, id);
+      return { css: content.replace("@apply flex;", "display:flex;"), diagnostics: [] };
+    }
+  }
+  const plugin = windrust({ native: FakeNativeCompiler });
+  assert.deepEqual(await plugin.transform(".card{@apply flex;}", "\0virtual:external.css"), {
+    code: ".card{display:flex;}",
+    map: null
+  });
+});
+
+test("does not let query submodules overwrite authored class candidates", async () => {
+  const sourceById = new Map();
+  let stylesheetCalls = 0;
+  class FakeNativeCompiler {
+    updateSource(id, content) {
+      sourceById.set(id, content);
+    }
+    transformStylesheet(_id, content) {
+      stylesheetCalls++;
+      return { css: content, diagnostics: [] };
+    }
+  }
+  const plugin = windrust({ native: FakeNativeCompiler });
+  const authored = '<div class="p-4"></div>';
+  for (const [file, suffix] of [
+    ["src/App.svelte", "?svelte&type=script"],
+    ["src/App.vue", "?vue&type=template"],
+    ["src/index.html", "?raw"],
+    ["src/demo.tsx", "?inline"],
+    ["src/code.ts", "?url"],
+    ["src/source.jsx", "#generated"]
+  ]) {
+    await plugin.transform(authored, file);
+    assert.equal(await plugin.transform('<div class="m-8"></div>', file + suffix), null);
+    assert.equal(sourceById.get(file), authored);
+  }
+  await plugin.transform(authored, "src/not-imported.html?raw");
+  assert.equal(sourceById.has("src/not-imported.html"), false);
+  assert.equal(await plugin.transform(".a {}", "src/app.css?raw"), null);
+  assert.equal(await plugin.transform(".a {}", "src/app.css?url&import"), null);
+  assert.deepEqual(await plugin.transform(".a {}", "src/app.css?direct"), { code: ".a {}", map: null });
+  assert.equal(stylesheetCalls, 1);
+});
+
+test("a query-only Vite import registers authored JSX, not the transformed query code", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "windrust-vite-query-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const authored = 'export default <div className="p-4" />;';
+  const generated = 'export default <div className="m-8" />;';
+  await writeFile(join(root, "Card.jsx"), authored);
+  await writeFile(join(root, "main.js"), 'export { default } from "./Card.jsx?variant=1";');
+  const sources = new Map();
+  class FakeNativeCompiler {
+    updateSource(id, content) { sources.set(id, content); }
+    build() {
+      return { css: "", diagnostics: [], stats: {
+        sourcesScanned: 0, bytesScanned: 0, candidatesFound: 0, uniqueCandidates: 0,
+        candidatesParsed: 0, cacheHits: 0, rulesGenerated: 0, rulesRemoved: 0
+      }};
+    }
+    dispose() {}
+  }
+  await build({
+    root, configFile: false, logLevel: "silent",
+    plugins: [
+      {
+        name: "query-variant", enforce: "pre",
+        transform(_source, id) {
+          return id.endsWith("Card.jsx?variant=1") ? generated : null;
+        }
+      },
+      windrust({ native: FakeNativeCompiler })
+    ],
+    build: {
+      write: false,
+      lib: { entry: "main.js", formats: ["es"] },
+      rollupOptions: { external: ["react/jsx-runtime"] }
+    }
+  });
+  assert.equal(sources.get(join(root, "Card.jsx").replaceAll("\\", "/")), authored);
+  assert.equal([...sources.values()].some((source) => source.includes("m-8")), false);
+});
+
+test("query fallback stays in the project, ignores transport queries and keeps the primary source", async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), "windrust-vite-query-"));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const root = join(parent, "site");
+  await mkdir(root);
+  const file = join(root, "Card.jsx");
+  const other = join(parent, "Outside.jsx");
+  await writeFile(file, "on disk");
+  await writeFile(other, "outside the project");
+  const updates = [];
+  const watched = [];
+  class FakeNativeCompiler {
+    updateSource(_id, content) { updates.push(content); }
+  }
+  const plugin = windrust({ native: FakeNativeCompiler });
+  plugin.configResolved({ root, publicDir: false, build: { outDir: "dist" } });
+  const transform = plugin.transform.bind({ addWatchFile: (id) => watched.push(id) });
+  for (const query of ["?raw", "?inline", "?import&url", "#fragment"]) {
+    await transform("generated", file + query);
+  }
+  await transform("generated", other + "?variant=1");
+  assert.deepEqual(updates, []);
+  await transform("generated", file + "?variant=1");
+  await writeFile(file, "changed on disk");
+  await plugin.watchChange(file, { event: "update" });
+  await transform("primary", file);
+  await writeFile(file, "must not replace primary");
+  await plugin.watchChange(file, { event: "update" });
+  await transform("generated", file + "?variant=2");
+  assert.deepEqual(updates, ["on disk", "changed on disk", "primary"]);
+  assert.deepEqual(watched, [file.replaceAll("\\", "/")]);
+});
+
+test("a Vite watch rebuild refreshes query-only sources from disk", { timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "windrust-vite-watch-"));
+  const file = join(root, "Card.jsx");
+  const authored = (utility) => `export default <div className="${utility}" />;`;
+  const writes = [];
+  let watcher;
+  t.after(async () => {
+    await watcher?.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await writeFile(file, authored("p-4"));
+  await writeFile(join(root, "main.js"), 'export { default } from "./Card.jsx?variant=1";');
+  class FakeNativeCompiler {
+    updateSource(id, content) {
+      if (id.endsWith("/Card.jsx")) writes.push(content);
+    }
+    build() {
+      return { css: "", diagnostics: [], stats: {
+        sourcesScanned: 0, bytesScanned: 0, candidatesFound: 0, uniqueCandidates: 0,
+        candidatesParsed: 0, cacheHits: 0, rulesGenerated: 0, rulesRemoved: 0
+      }};
+    }
+    dispose() {}
+  }
+  watcher = await build({
+    root, configFile: false, logLevel: "silent", plugins: [windrust({ native: FakeNativeCompiler })],
+    build: {
+      watch: {}, write: false, lib: { entry: "main.js", formats: ["es"] },
+      rollupOptions: { external: ["react/jsx-runtime"] }
+    }
+  });
+  await new Promise((finish, fail) => {
+    let buildCount = 0;
+    watcher.on("event", (event) => {
+      if (event.code === "ERROR") fail(event.error);
+      if (event.code !== "END") return;
+      if (++buildCount === 1) {
+        void writeFile(file, authored("m-8")).catch(fail);
+      } else {
+        finish();
+      }
+    });
+  });
+  assert.deepEqual(writes, [authored("p-4"), authored("m-8")]);
+});

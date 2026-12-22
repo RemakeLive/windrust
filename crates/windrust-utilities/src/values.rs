@@ -2157,6 +2157,17 @@ pub(super) fn border_value_is_width(value: ValueAst<'_>) -> bool {
     }
 }
 
+pub(super) fn divide_color_is_width(decoded: &str) -> bool {
+    let content = decoded.trim_matches([' ', '\t', '\n', '\r', '\u{000c}']);
+    // A color may come from a custom property. Reject known lengths and math,
+    // but preserve the original color semantics of var() and its shorthand.
+    if content.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("var(")) {
+        return false;
+    }
+    ["thin", "medium", "thick"].iter().any(|keyword| content.eq_ignore_ascii_case(keyword))
+        || valid_length_value(content, false)
+}
+
 pub(super) fn border_side_declarations(
     edge: SpacingEdge,
     component: &str,

@@ -24,8 +24,9 @@ use swc_common::{sync::Lrc, BytePos, FileName, SourceMap, Span as SwcSpan, Spann
 use swc_ecma_ast::{
     ArrowExpr, BinaryOp, BlockStmt, CallExpr, Callee, CatchClause, ClassDecl, Constructor, Expr,
     FnDecl, FnExpr, ForInStmt, ForOfStmt, ForStmt, Function, ImportDecl, ImportSpecifier, JSXAttr,
-    JSXAttrName, JSXAttrValue, JSXExpr, Lit, MemberProp, ObjectPatProp, ParamOrTsParamProp, Pat,
-    Program, Prop, PropName, PropOrSpread, Str, Tpl, TsParamPropParam, VarDecl, VarDeclKind,
+    JSXAttrName, JSXAttrOrSpread, JSXAttrValue, JSXExpr, Lit, MemberProp, ObjectPatProp,
+    ParamOrTsParamProp, Pat, Program, Prop, PropName, PropOrSpread, Str, Tpl, TsParamPropParam,
+    VarDecl, VarDeclKind,
 };
 use swc_ecma_parser::{lexer::Lexer, EsSyntax, Parser, StringInput, Syntax, TsSyntax};
 use swc_ecma_visit::{Visit, VisitWith};
@@ -902,9 +903,13 @@ fn is_known_helper(name: &str) -> bool {
 }
 
 fn class_attribute(node: &JSXAttr) -> Option<&JSXAttrValue> {
-    matches!(&node.name, JSXAttrName::Ident(name) if matches!(name.sym.as_ref(), "class" | "className"))
+    matches!(&node.name, JSXAttrName::Ident(name) if is_class_attribute_name(name.sym.as_ref()))
         .then_some(node.value.as_ref())
         .flatten()
+}
+
+fn is_class_attribute_name(name: &str) -> bool {
+    matches!(name, "class" | "className")
 }
 
 #[derive(Clone, Copy)]
@@ -957,6 +962,23 @@ fn direct_class_literal(expression: &Expr) -> Option<ClassLiteral<'_>> {
     }
 }
 
+fn jsx_spread_class_values(expression: &Expr) -> impl Iterator<Item = &Expr> {
+    let properties = match unwrap_class_expression(expression) {
+        Expr::Object(object) => object.props.as_slice(),
+        _ => &[],
+    };
+    properties.iter().filter_map(|property| {
+        let PropOrSpread::Prop(property) = property else { return None };
+        let Prop::KeyValue(property) = property.as_ref() else { return None };
+        let name = match &property.key {
+            PropName::Ident(key) => Some(key.sym.as_ref()),
+            PropName::Str(key) => key.value.as_str(),
+            _ => None,
+        };
+        name.filter(|name| is_class_attribute_name(name)).map(|_| property.value.as_ref())
+    })
+}
+
 #[derive(Clone, Copy)]
 enum ObjectClasses {
     Ignore,
@@ -964,11 +986,37 @@ enum ObjectClasses {
     Values,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassPosition {
+    Value,
+    ArraySpread,
+}
+
+impl ClassPosition {
+    const fn for_argument(spread: bool) -> Self {
+        if spread {
+            Self::ArraySpread
+        } else {
+            Self::Value
+        }
+    }
+
+    fn direct_literal(self, expression: &Expr) -> Option<ClassLiteral<'_>> {
+        match self {
+            Self::Value => direct_class_literal(expression),
+            Self::ArraySpread => None,
+        }
+    }
+}
+
 // Follow expression positions that can produce class values. Generic AST traversal would also
 // include strings used as conditions, arguments to unknown functions and callback bodies.
+// For a spread, follow statically visible array branches, not unknown iterables or strings (whose
+// elements would be characters, not class-list literals).
 fn visit_class_literals<'a>(
     expression: &'a Expr,
     objects: ObjectClasses,
+    position: ClassPosition,
     depth: usize,
     visit: &mut impl FnMut(ClassLiteral<'a>),
 ) {
@@ -976,30 +1024,31 @@ fn visit_class_literals<'a>(
         return;
     }
     let expression = unwrap_class_expression(expression);
-    if let Some(literal) = direct_class_literal(expression) {
+    if let Some(literal) = position.direct_literal(expression) {
         visit(literal);
         return;
     }
     match expression {
         Expr::Cond(value) => {
-            visit_class_literals(&value.cons, objects, depth + 1, visit);
-            visit_class_literals(&value.alt, objects, depth + 1, visit);
+            visit_class_literals(&value.cons, objects, position, depth + 1, visit);
+            visit_class_literals(&value.alt, objects, position, depth + 1, visit);
         }
         Expr::Bin(value) if value.op == BinaryOp::LogicalAnd => {
-            visit_class_literals(&value.right, objects, depth + 1, visit);
+            visit_class_literals(&value.right, objects, position, depth + 1, visit);
         }
         Expr::Bin(value)
             if matches!(value.op, BinaryOp::LogicalOr | BinaryOp::NullishCoalescing) =>
         {
-            visit_class_literals(&value.left, objects, depth + 1, visit);
-            visit_class_literals(&value.right, objects, depth + 1, visit);
+            visit_class_literals(&value.left, objects, position, depth + 1, visit);
+            visit_class_literals(&value.right, objects, position, depth + 1, visit);
         }
         Expr::Array(array) => {
-            for item in array.elems.iter().flatten().filter(|item| item.spread.is_none()) {
-                visit_class_literals(&item.expr, objects, depth + 1, visit);
+            for item in array.elems.iter().flatten() {
+                let position = ClassPosition::for_argument(item.spread.is_some());
+                visit_class_literals(&item.expr, objects, position, depth + 1, visit);
             }
         }
-        Expr::Object(object) => {
+        Expr::Object(object) if position == ClassPosition::Value => {
             for property in &object.props {
                 let PropOrSpread::Prop(property) = property else { continue };
                 let Prop::KeyValue(property) = property.as_ref() else { continue };
@@ -1010,7 +1059,7 @@ fn visit_class_literals<'a>(
                         }
                     }
                     ObjectClasses::Values => {
-                        visit_class_literals(&property.value, objects, depth + 1, visit)
+                        visit_class_literals(&property.value, objects, position, depth + 1, visit)
                     }
                     ObjectClasses::Ignore => {}
                 }
@@ -1023,6 +1072,7 @@ fn visit_class_literals<'a>(
 fn helper_objects(helper: &str) -> ObjectClasses {
     match helper {
         "cva" | "tv" => ObjectClasses::Values,
+        // Tailwind Merge's ClassNameValue supports nested arrays, not clsx-style dictionaries.
         "twJoin" | "twMerge" => ObjectClasses::Ignore,
         _ => ObjectClasses::Keys,
     }
@@ -1032,14 +1082,24 @@ impl Visit for CandidateVisitor<'_> {
     fn visit_call_expr(&mut self, node: &CallExpr) {
         if let Some(helper) = self.bindings.helper(node) {
             let objects = helper_objects(helper);
-            for argument in node.args.iter().filter(|argument| argument.spread.is_none()) {
-                visit_class_literals(&argument.expr, objects, 0, &mut |literal| {
+            for argument in &node.args {
+                let position = ClassPosition::for_argument(argument.spread.is_some());
+                visit_class_literals(&argument.expr, objects, position, 0, &mut |literal| {
                     let result = self.add_literal(literal.span(), true);
                     self.record_error(result);
                 });
             }
         }
         // A nested recognized helper or JSX class attribute is an independent class source.
+        node.visit_children_with(self);
+    }
+
+    fn visit_jsx_attr_or_spread(&mut self, node: &JSXAttrOrSpread) {
+        if let (true, JSXAttrOrSpread::SpreadElement(spread)) = (self.include_jsx, node) {
+            for value in jsx_spread_class_values(&spread.expr) {
+                self.add_jsx_class_expression(value);
+            }
+        }
         node.visit_children_with(self);
     }
 
@@ -1051,15 +1111,27 @@ impl Visit for CandidateVisitor<'_> {
             }
             Some(JSXAttrValue::JSXExprContainer(container)) => {
                 if let JSXExpr::Expr(expression) = &container.expr {
-                    visit_class_literals(expression, ObjectClasses::Ignore, 0, &mut |literal| {
-                        let result = self.add_literal(literal.span(), true);
-                        self.record_error(result);
-                    });
+                    self.add_jsx_class_expression(expression);
                 }
             }
             _ => {}
         }
         node.visit_children_with(self);
+    }
+}
+
+impl CandidateVisitor<'_> {
+    fn add_jsx_class_expression(&mut self, expression: &Expr) {
+        visit_class_literals(
+            expression,
+            ObjectClasses::Ignore,
+            ClassPosition::Value,
+            0,
+            &mut |literal| {
+                let result = self.add_literal(literal.span(), true);
+                self.record_error(result);
+            },
+        );
     }
 }
 
@@ -1076,9 +1148,35 @@ impl ClassListVisitor {
         let end = span.hi.0.saturating_sub(self.base.0);
         self.offset >= start && self.offset < end
     }
+
+    fn hovered_jsx_class_expression(&self, expression: &Expr) -> Option<String> {
+        let mut hovered = None;
+        visit_class_literals(
+            expression,
+            ObjectClasses::Ignore,
+            ClassPosition::Value,
+            0,
+            &mut |literal| {
+                if self.contains(literal.span()) {
+                    hovered = literal.content();
+                }
+            },
+        );
+        hovered
+    }
 }
 
 impl Visit for ClassListVisitor {
+    fn visit_jsx_attr_or_spread(&mut self, node: &JSXAttrOrSpread) {
+        if let (None, JSXAttrOrSpread::SpreadElement(spread)) = (&self.result, node) {
+            if self.contains(spread.expr.span()) {
+                self.result = jsx_spread_class_values(&spread.expr)
+                    .find_map(|value| self.hovered_jsx_class_expression(value));
+            }
+        }
+        node.visit_children_with(self);
+    }
+
     fn visit_jsx_attr(&mut self, node: &JSXAttr) {
         if self.result.is_none() {
             match class_attribute(node) {
@@ -1089,18 +1187,7 @@ impl Visit for ClassListVisitor {
                     if self.contains(container.span) =>
                 {
                     if let JSXExpr::Expr(expression) = &container.expr {
-                        let mut hovered = None;
-                        visit_class_literals(
-                            expression,
-                            ObjectClasses::Ignore,
-                            0,
-                            &mut |literal| {
-                                if self.contains(literal.span()) {
-                                    hovered = literal.content();
-                                }
-                            },
-                        );
-                        self.result = hovered;
+                        self.result = self.hovered_jsx_class_expression(expression);
                     }
                 }
                 _ => {}
@@ -1115,21 +1202,28 @@ impl Visit for ClassListVisitor {
                 let objects = helper_objects(helper);
                 let mut parts = Vec::new();
                 let mut hovered = false;
-                for argument in node.args.iter().filter(|argument| argument.spread.is_none()) {
-                    if let Some(literal) = direct_class_literal(&argument.expr) {
+                for argument in &node.args {
+                    let position = ClassPosition::for_argument(argument.spread.is_some());
+                    if let Some(literal) = position.direct_literal(&argument.expr) {
                         if let Some(content) = literal.content() {
                             hovered |= self.contains(literal.span());
                             parts.push(content);
                         }
                     } else if self.contains(argument.expr.span()) {
-                        visit_class_literals(&argument.expr, objects, 0, &mut |literal| {
-                            if self.contains(literal.span()) {
-                                if let Some(content) = literal.content() {
-                                    hovered = true;
-                                    parts.push(content);
+                        visit_class_literals(
+                            &argument.expr,
+                            objects,
+                            position,
+                            0,
+                            &mut |literal| {
+                                if self.contains(literal.span()) {
+                                    if let Some(content) = literal.content() {
+                                        hovered = true;
+                                        parts.push(content);
+                                    }
                                 }
-                            }
-                        });
+                            },
+                        );
                     }
                 }
                 if hovered && !parts.is_empty() {
@@ -1249,6 +1343,68 @@ mod tests {
         "#;
 
         assert_eq!(raws(source, SourceKind::Jsx), vec!["flex", "rounded", "p-4", "p-8", "hidden"]);
+    }
+
+    #[test]
+    fn extracts_only_class_values_from_inline_jsx_spreads() {
+        let source = r#"
+            const external = {className: "hidden"};
+            <main {...({className: "flex p-4", title: "hover:p-9"} as const)} {...external}>
+                <div {...{"class": active ? "grid" : "block", other: "p-6"}} />
+                <div {...{ className: makeName("p-8"), "data-class": "p-7" }} />
+            </main>
+        "#;
+
+        let candidates = extract(source, SourceKind::Tsx).unwrap();
+        assert_eq!(
+            candidates.iter().map(|c| c.raw()).collect::<Vec<_>>(),
+            ["flex", "p-4", "grid", "block"]
+        );
+        for candidate in candidates {
+            let span = candidate.span();
+            assert_eq!(&source[span.start() as usize..span.end() as usize], candidate.raw());
+        }
+        assert!(super::extract_helper_candidates(source).unwrap().is_empty());
+        let offset = source.find("flex p-4").unwrap() as u32;
+        assert_eq!(
+            super::static_class_list_at_offset(source, SourceKind::Tsx, offset).unwrap().as_deref(),
+            Some("flex p-4"),
+        );
+    }
+
+    #[test]
+    fn extracts_statically_visible_array_spreads_in_class_helpers() {
+        let source = r#"
+            const dynamic = ["p-1"];
+            clsx("flex", ...(["p-4", ...["gap-1"]] as const));
+            clsx(...(check("p-10") ? ["grid"] : ["block"]));
+            clsx(...(ready && ["inline"]), ...(fallback || ["p-8"]));
+            clsx([...(fallback ?? [{ "rounded": active }])]);
+            clsx(...dynamic, ..."p-2", ...factory("p-3"), ...(ready ? ["p-9"] : "p-6"));
+        "#;
+
+        assert_eq!(
+            raws(source, SourceKind::TypeScript),
+            ["flex", "p-4", "gap-1", "grid", "block", "inline", "p-8", "rounded", "p-9"]
+        );
+        let offset = source.find("gap-1").unwrap() as u32;
+        assert_eq!(
+            super::static_class_list_at_offset(source, SourceKind::TypeScript, offset)
+                .unwrap()
+                .as_deref(),
+            Some("flex gap-1"),
+        );
+    }
+
+    #[test]
+    fn distinguishes_tailwind_merge_arrays_from_clsx_dictionaries() {
+        let source = r#"
+            import { twJoin, twMerge } from 'tailwind-merge';
+            twJoin(...["flex"], { "hidden": active });
+            twMerge({ "p-2": active }, clsx({ "grid": active }));
+        "#;
+
+        assert_eq!(raws(source, SourceKind::TypeScript), ["flex", "grid"]);
     }
 
     #[test]

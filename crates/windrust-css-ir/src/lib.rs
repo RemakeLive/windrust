@@ -1149,7 +1149,14 @@ pub fn is_attribute_name(value: &str) -> bool {
 fn declaration_features(property: &str, value: &str) -> Vec<CssFeature> {
     let lower_property = property.to_ascii_lowercase();
     let lower_value = value.to_ascii_lowercase();
-    let unprefixed_property = lower_property.strip_prefix("-webkit-").unwrap_or(&lower_property);
+    let unprefixed_property = if lower_property.starts_with('-') {
+        ["-webkit-", "-moz-", "-ms-", "-o-"]
+            .into_iter()
+            .find_map(|prefix| lower_property.strip_prefix(prefix))
+            .unwrap_or(&lower_property)
+    } else {
+        &lower_property
+    };
     let mut features = Vec::new();
     if lower_property == "content-visibility" {
         features.push(CssFeature::ContentVisibility);
@@ -1266,7 +1273,8 @@ fn scan_css_value(mut value: &str) -> CssValueFeatureScan {
     use cssparser::Token;
     let mut scan = CssValueFeatureScan::default();
     let mut depth = 0_usize;
-    let mut outer_calc = None;
+    let mut outer_math = None;
+    let mut env_name_depth = None;
 
     // A parser skips the body of a block on its next read. Restart immediately
     // after each opening token instead. Each byte is consumed once, regardless
@@ -1305,9 +1313,11 @@ fn scan_css_value(mut value: &str) -> CssValueFeatureScan {
                     );
                 }
                 Token::Ident(ident) => {
-                    scan.calc_keywords |= outer_calc.is_some()
+                    scan.calc_keywords |= outer_math.is_some()
+                        && env_name_depth.is_none()
                         && matches!(ident.as_ref(), "infinity" | "-infinity" | "pi" | "e" | "nan");
                 }
+                Token::Comma if env_name_depth == Some(depth) => env_name_depth = None,
                 Token::Function(_)
                 | Token::ParenthesisBlock
                 | Token::SquareBracketBlock
@@ -1321,8 +1331,15 @@ fn scan_css_value(mut value: &str) -> CssValueFeatureScan {
                             "backdrop-filter" => {
                                 scan.functions[3] = Some(CssFeature::BackdropFilter)
                             }
-                            "calc" | "min" | "max" | "clamp" if outer_calc.is_none() => {
-                                outer_calc = Some(depth);
+                            // The name and optional indices precede the first comma.
+                            // The fallback after it can supply part of the math expression.
+                            "env" if env_name_depth.is_none() => env_name_depth = Some(depth),
+                            "calc" | "min" | "max" | "clamp" | "round" | "mod" | "rem" | "sin"
+                            | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "pow"
+                            | "sqrt" | "hypot" | "log" | "exp" | "abs" | "sign"
+                                if outer_math.is_none() =>
+                            {
+                                outer_math = Some(depth);
                             }
                             _ => {}
                         }
@@ -1331,8 +1348,11 @@ fn scan_css_value(mut value: &str) -> CssValueFeatureScan {
                     break;
                 }
                 Token::CloseParenthesis | Token::CloseSquareBracket | Token::CloseCurlyBracket => {
-                    if outer_calc == Some(depth) {
-                        outer_calc = None;
+                    if env_name_depth == Some(depth) {
+                        env_name_depth = None;
+                    }
+                    if outer_math == Some(depth) {
+                        outer_math = None;
                     }
                     depth = depth.saturating_sub(1);
                 }
@@ -1741,13 +1761,20 @@ mod tests {
     }
 
     #[test]
-    fn webkit_prefixed_mask_and_backdrop_features_are_normalized() {
+    fn vendor_prefixed_mask_and_backdrop_features_are_normalized() {
         for (property, feature) in [
             ("-webkit-mask-image", super::CssFeature::Masking),
             ("-webkit-backdrop-filter", super::CssFeature::BackdropFilter),
+            ("-moz-mask", super::CssFeature::Masking),
+            ("-MOZ-Backdrop-Filter", super::CssFeature::BackdropFilter),
+            ("-o-mask-image", super::CssFeature::Masking),
+            ("-ms-backdrop-filter", super::CssFeature::BackdropFilter),
         ] {
             let declaration = CssDeclaration::new(property, "none");
             assert_eq!(declaration.required_features(), vec![feature], "{property}");
+        }
+        for property in ["--webkit-mask-image", "--moz-backdrop-filter", "-other-mask-image"] {
+            assert!(CssDeclaration::new(property, "none").required_features().is_empty());
         }
     }
 
@@ -1852,6 +1879,67 @@ mod tests {
             radius.browser_support(BrowserTarget::Safari15).unsupported,
             vec![CssFeature::CalcKeywords]
         );
+    }
+
+    #[test]
+    fn reports_math_constants_in_newer_math_functions() {
+        for value in [
+            "POW(2, PI)",
+            "sqrt(e)",
+            "hypot(pi, 3)",
+            "round(up, pi, 1)",
+            "mod(pi, 2)",
+            "rem(infinity, 2)",
+            "sin(pi)",
+            "cos(pi)",
+            "tan(pi)",
+            "asin(nan)",
+            "acos(nan)",
+            "atan(infinity)",
+            "atan2(-infinity, 2)",
+            "log(e)",
+            "exp(e)",
+            "abs(-infinity)",
+            "sign(nan)",
+            "calc(pow(2, pi) * 1px)",
+        ] {
+            let rule = CssRule::style(
+                OrderKey::default(),
+                ".box",
+                vec![CssDeclaration::new("width", value)],
+            );
+            assert_eq!(
+                rule.browser_support(BrowserTarget::Safari15).unsupported,
+                vec![CssFeature::CalcKeywords],
+                "{value}",
+            );
+        }
+        for value in ["pow(2, 3) pi", "not-a-math-function(pi)", "var(--name, e)"] {
+            assert!(CssDeclaration::new("width", value).required_features().is_empty(), "{value}");
+        }
+    }
+
+    #[test]
+    fn environment_variable_names_are_not_math_constants() {
+        for value in [
+            "round(env(e, 10px), 1px)",
+            "calc(1px + env(pi 0 1))",
+            "min(env(e, env(pi, 1px)), env(nan, 2px))",
+        ] {
+            assert!(CssDeclaration::new("width", value).required_features().is_empty(), "{value}");
+        }
+        for value in [
+            "round(env(e, 1px * pi), 1px)",
+            "calc(env(nan) * e)",
+            "round(env(pi, env(e, calc(1px * e))), 1px)",
+            "env(e, round(1px * pi, 1px))",
+        ] {
+            assert_eq!(
+                CssDeclaration::new("width", value).required_features(),
+                vec![CssFeature::CalcKeywords],
+                "{value}",
+            );
+        }
     }
 
     #[test]

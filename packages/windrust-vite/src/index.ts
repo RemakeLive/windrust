@@ -1,5 +1,5 @@
-import { readFile, readdir } from "node:fs/promises";
-import { resolve } from "node:path";
+import { readFile, readdir, realpath, stat } from "node:fs/promises";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 
 import {
   createCompiler,
@@ -49,6 +49,7 @@ export interface ViteWatchChange {
 export interface VitePluginContext {
   warn(message: string): void;
   error(message: string): never;
+  addWatchFile?(file: string): void;
 }
 
 /** Result returned by Vite's CSS transform hook. */
@@ -75,7 +76,7 @@ export interface WindRustVitePlugin {
   load(id: string): string | undefined;
   transform(this: VitePluginContext, code: string, id: string): Promise<ViteTransformResult | null>;
   handleHotUpdate(context: ViteHotUpdateContext): Promise<readonly ViteModule[]>;
-  watchChange(id: string, change: ViteWatchChange): void;
+  watchChange(id: string, change: ViteWatchChange): void | Promise<void>;
 }
 
 /** Options for the Vite adapter. */
@@ -113,6 +114,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
   };
 
   const sourceContents = new Map<string, string>();
+  const querySources = new Map<string, object>();
   let cachedBuild: BuildResult | undefined;
   let reportedWarnings = new Set<string>();
 
@@ -130,6 +132,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
       cachedBuild = undefined;
     }
     sourceContents.delete(id);
+    querySources.delete(id);
   };
 
   const buildCss = (logger?: { warn(message: string): void; error(message: string): void }): string => {
@@ -158,6 +161,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
     compiler?.dispose();
     compiler = undefined;
     sourceContents.clear();
+    querySources.clear();
     vueSources.clear();
     cachedBuild = undefined;
     reportedWarnings.clear();
@@ -188,6 +192,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
       for await (const file of vueFiles(root, excludedDirectories)) {
         if (shouldInclude(file)) {
           const id = normalizeModuleId(file);
+          querySources.delete(id);
           updateSource(id, await readFile(file, "utf8"));
           nextVueSources.add(id);
           this.addWatchFile(file);
@@ -220,7 +225,17 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
     },
     async transform(this: VitePluginContext, code: string, id: string): Promise<ViteTransformResult | null> {
       const normalizedId = normalizeModuleId(id);
+      // Virtual output is already compiled. Query/fragment variants can contain
+      // generated code, not the source associated with this normalized path.
+      if (normalizedId === resolvedVirtualId) {
+        return null;
+      }
       if (isCss(normalizedId)) {
+        // These imports return an asset URL or raw text, not a stylesheet.
+        // Keep Vite's real stylesheet views (for example ?direct and ?inline).
+        if (/[?&](?:raw|url)(?:[=&]|$)/.test(id.split("#", 1)[0] ?? "")) {
+          return null;
+        }
         const result: StylesheetResult = activeCompiler().transformStylesheet(normalizedId, code, normalizedId);
         const { errors, warnings } = formatDiagnostics(result.diagnostics);
         for (const warning of warnings) {
@@ -231,12 +246,34 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
         }
         return { code: result.css, map: null };
       }
-      // Vue submodules contain compiled JavaScript and share the SFC's normalized ID.
-      if (shouldInclude(normalizedId) && !(/\.vue$/i.test(normalizedId) && /[?#]/.test(id))) {
+      if (!shouldInclude(normalizedId)) {
+        return null;
+      }
+      if (!/[?#]/.test(id)) {
+        querySources.delete(normalizedId);
         updateSource(normalizedId, code);
-        if (serving) {
-          buildCss(this);
+      } else {
+        // Query transforms may contain generated code. Register the authored file
+        // once if this view is its only import, never replacing a primary source.
+        const query = id.indexOf("?");
+        if (
+          !root || query < 0 || (id.includes("#") && id.indexOf("#") < query)
+          || !isAbsolute(normalizedId)
+          || /[?&](?:raw|inline|url)(?:[=&]|$)/.test(id.split("#", 1)[0] ?? "")
+          || sourceContents.has(normalizedId)
+        ) {
+          return null;
         }
+        const authored = await readProjectSource(root, normalizedId, excludedDirectories);
+        if (authored === undefined || sourceContents.has(normalizedId)) {
+          return null;
+        }
+        this.addWatchFile?.(normalizedId);
+        updateSource(normalizedId, authored);
+        querySources.set(normalizedId, {});
+      }
+      if (serving) {
+        buildCss(this);
       }
       return null;
     },
@@ -263,13 +300,61 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
       }
       return context.modules;
     },
-    watchChange(id: string, change: ViteWatchChange): void {
+    async watchChange(id: string, change: ViteWatchChange): Promise<void> {
       const normalizedId = normalizeModuleId(id);
       if (change.event === "delete" && shouldInclude(normalizedId)) {
         removeSource(normalizedId);
+      } else if (!serving && querySources.has(normalizedId)) {
+        // Rollup may reuse query transforms on rebuild, but the fallback source
+        // is the on-disk file and must refresh before building virtual CSS.
+        const revision = {};
+        querySources.set(normalizedId, revision);
+        const authored = await readProjectSource(root, normalizedId, excludedDirectories);
+        if (querySources.get(normalizedId) !== revision) {
+          return;
+        }
+        if (authored === undefined) {
+          removeSource(normalizedId);
+        } else {
+          updateSource(normalizedId, authored);
+        }
       }
     }
   };
+}
+
+function withinProject(root: string, file: string): boolean {
+  const child = relative(root, file);
+  return child !== "" && !isAbsolute(child)
+    && !child.split(sep).some((name) => name.startsWith(".") || name === "node_modules");
+}
+
+async function readProjectSource(
+  root: string,
+  file: string,
+  excluded: ReadonlySet<string>
+): Promise<string | undefined> {
+  const inExcludedDirectory = (base: string, path: string): boolean => Array.from(excluded).some((dir) => {
+    const excludedPath = resolve(base, relative(root, dir));
+    return path === excludedPath || path.startsWith(excludedPath + sep);
+  });
+  const absoluteFile = resolve(file);
+  if (!withinProject(root, absoluteFile) || inExcludedDirectory(root, absoluteFile)) {
+    return;
+  }
+  try {
+    const canonicalRoot = await realpath(root);
+    const canonicalFile = await realpath(absoluteFile);
+    if (!withinProject(canonicalRoot, canonicalFile) || inExcludedDirectory(canonicalRoot, canonicalFile)
+      || !(await stat(canonicalFile)).isFile()) {
+      return;
+    }
+    return await readFile(canonicalFile, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return;
+    throw error;
+  }
 }
 
 async function* vueFiles(root: string, excluded: ReadonlySet<string>): AsyncGenerator<string> {

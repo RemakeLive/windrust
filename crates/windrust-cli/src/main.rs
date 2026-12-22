@@ -114,7 +114,7 @@ struct Options {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "windrust", about = "Build deterministic utility CSS from source files.")]
+#[command(name = "windrust", version, about = "Build deterministic utility CSS from source files.")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -260,8 +260,14 @@ fn parse_cli(mut arguments: Vec<String>) -> Result<Cli, CliError> {
                 }
             }
         }
-        Some("build" | "watch" | "capabilities" | "help" | "--help" | "-h") => {}
-        _ => arguments.insert(0, "build".to_owned()),
+        Some(
+            "build" | "watch" | "capabilities" | "help" | "--help" | "-h" | "--version" | "-V",
+        ) => {}
+        Some(first) if first.starts_with('-') || is_implicit_build_path(first) => {
+            arguments.insert(0, "build".to_owned());
+        }
+        // Leave an unknown bare word to Clap so typos get its subcommand suggestions.
+        _ => {}
     }
     Cli::try_parse_from(std::iter::once("windrust".to_owned()).chain(arguments)).map_err(|error| {
         if error.use_stderr() {
@@ -270,6 +276,14 @@ fn parse_cli(mut arguments: Vec<String>) -> Result<Cli, CliError> {
             CliError::Help(error)
         }
     })
+}
+
+fn is_implicit_build_path(value: &str) -> bool {
+    let path = Path::new(value);
+    path.exists()
+        || path.extension().is_some()
+        || value.chars().any(std::path::is_separator)
+        || matches!(path.components().next(), Some(std::path::Component::Prefix(_)))
 }
 
 fn class_operand(value: &str) -> &str {

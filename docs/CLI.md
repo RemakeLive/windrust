@@ -3,6 +3,7 @@
 Install the native `windrust` binary as described in [Get started](./GETTING_STARTED.md).
 Use `windrust --help` to list commands and `windrust help watch` or
 `windrust watch -h` for one command. Every command accepts `--help` and `-h`.
+Use `windrust --version` or `windrust -V` to print the installed version.
 
 All six commands accept `--config PATH` for a declarative JSON or CSS
 [configuration](./CONFIGURATION.md). Pass it explicitly, even when the file is named
@@ -15,7 +16,9 @@ windrust build [OPTIONS] [INPUT...]
 ```
 
 Supply at least one input or `--stylesheet`. Each path can be a file or directory.
-Omitting the command selects `build`, so `windrust src` builds the `src` directory.
+An existing input path or a build flag can select `build` implicitly, so
+`windrust src` builds an existing `src` directory. Use `windrust build PATH`
+or `windrust --input PATH` to treat an arbitrary word as a path explicitly.
 
 ```bash
 windrust build --pretty --stats index.html

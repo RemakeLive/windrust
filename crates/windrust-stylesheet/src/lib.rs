@@ -9,7 +9,7 @@
 
 use std::{error::Error, fmt};
 
-use cssparser::{Parser, ParserInput};
+use cssparser::{Parser, ParserInput, Token};
 use windrust_compiler::{
     composable_custom_property_reset_rule_with_contain, composable_custom_property_reset_style,
     ApplyCandidate, Compiler, CompositionInput,
@@ -137,7 +137,7 @@ pub fn extract_build_directives(input: &str) -> Result<BuildDirectives, BuildDir
     let mut directives = BuildDirectives::default();
     for (offset, statement) in root_statements(input) {
         let trimmed_start = leading_css_trivia_end(statement);
-        let trimmed = statement[trimmed_start..].trim();
+        let trimmed = &statement[trimmed_start..];
         let directive_offset = offset.saturating_add(trimmed_start);
         if let Some(body) = directive_body(trimmed, "@plugin") {
             directives.plugins.push(parse_string_argument(body, directive_offset, "@plugin")?);
@@ -148,25 +148,7 @@ pub fn extract_build_directives(input: &str) -> Result<BuildDirectives, BuildDir
                 "@reference",
             )?);
         } else if let Some(body) = directive_body(trimmed, "@source") {
-            if body.starts_with("inline(") && body.ends_with(')') {
-                let inner = body["inline(".len()..body.len().saturating_sub(1)].trim();
-                directives.sources.push(SourceDirective::Inline(parse_string_argument(
-                    inner,
-                    directive_offset,
-                    "@source inline()",
-                )?));
-            } else if body.starts_with("not ") || body.starts_with("not(") {
-                return Err(BuildDirectiveError::new(
-                    "@source negation is not supported by the deterministic extractor",
-                    directive_offset,
-                ));
-            } else {
-                directives.sources.push(SourceDirective::Path(parse_string_argument(
-                    body,
-                    directive_offset,
-                    "@source",
-                )?));
-            }
+            directives.sources.push(parse_source_argument(body, directive_offset)?);
         }
     }
     Ok(directives)
@@ -174,7 +156,60 @@ pub fn extract_build_directives(input: &str) -> Result<BuildDirectives, BuildDir
 
 fn directive_body<'a>(statement: &'a str, keyword: &str) -> Option<&'a str> {
     let body = statement.strip_prefix(keyword)?;
-    (body.chars().next().is_none_or(char::is_whitespace)).then(|| body.trim())
+    // An unescaped at-keyword ends before a non-name character, including a quote
+    // or the slash starting a comment. Non-ASCII code points (even NBSP) extend
+    // the name; a backslash may escape another name character.
+    let continues_name = body.chars().next().is_some_and(|character| {
+        character.is_ascii_alphanumeric()
+            || matches!(character, '-' | '_' | '\\' | '\0')
+            || !character.is_ascii()
+    });
+    (!continues_name).then_some(body)
+}
+
+fn parse_source_argument(
+    body: &str,
+    offset: usize,
+) -> Result<SourceDirective, BuildDirectiveError> {
+    let mut input = ParserInput::new(body);
+    let mut parser = Parser::new(&mut input);
+    match parser.next() {
+        Ok(Token::Function(name)) if &**name == "inline" => {
+            let value = parser
+                .parse_nested_block(|parser| {
+                    let value = parser.expect_string_cloned()?;
+                    // Consume trailing trivia before capturing the position of the closing
+                    // delimiter (or EOF). expect_exhausted() alone does not advance.
+                    parser.expect_exhausted()?;
+                    let _ = parser.next();
+                    Ok::<_, cssparser::ParseError<'_, ()>>((value, parser.position()))
+                })
+                .ok()
+                // cssparser accepts EOF as an implicit closing paren; build directives do not.
+                .filter(|(_, end)| parser.position() != *end && parser.expect_exhausted().is_ok())
+                .map(|(value, _)| value)
+                .ok_or_else(|| {
+                    BuildDirectiveError::new(
+                        "@source inline() requires exactly one quoted string",
+                        offset,
+                    )
+                })?;
+            if value.is_empty() {
+                return Err(BuildDirectiveError::new(
+                    "@source inline() requires a non-empty value",
+                    offset,
+                ));
+            }
+            Ok(SourceDirective::Inline(value.to_string()))
+        }
+        Ok(Token::Ident(name) | Token::Function(name)) if &**name == "not" => {
+            Err(BuildDirectiveError::new(
+                "@source negation is not supported by the deterministic extractor",
+                offset,
+            ))
+        }
+        _ => parse_string_argument(body, offset, "@source").map(SourceDirective::Path),
+    }
 }
 
 fn parse_string_argument(
@@ -235,16 +270,16 @@ fn root_statements(input: &str) -> Vec<(usize, &str)> {
             cursor += width;
             continue;
         }
-        if input[cursor..].starts_with("/*") {
-            comment = true;
-            cursor += 2;
-            continue;
-        }
         if let Some(active) = quote {
             if character == active {
                 quote = None;
             }
             cursor += width;
+            continue;
+        }
+        if input[cursor..].starts_with("/*") {
+            comment = true;
+            cursor += 2;
             continue;
         }
         match character {
@@ -497,6 +532,64 @@ fn defines_keyframes(css: &str, name: &str, text: &str) -> bool {
         existing == name
             && keyframes_rule_name(existing_text).eq_ignore_ascii_case(keyframes_rule_name(text))
     })
+}
+
+/// Returns the authored `@apply` candidate at a UTF-8 byte offset in a CSS style rule.
+///
+/// This inspects source spans without expanding utilities or rewriting CSS. It returns
+/// `None` for comments, strings, invalid directives, and offsets outside candidates.
+#[must_use]
+pub fn apply_candidate_at_offset(input: &str, offset: u32) -> Option<ApplyCandidate> {
+    let target = usize::try_from(offset).ok()?;
+    if target >= input.len() || !input.contains("@apply") {
+        return None;
+    }
+
+    // The BOM is not part of the first prelude. Start after it without shifting
+    // the caller's byte offset or the spans returned by the stylesheet parser.
+    let bom_len = if input.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let (mut start, mut end, mut in_style_rule) = (bom_len, input.len(), false);
+    while start <= target && target < end {
+        let item_end = match next_boundary(input, start, end).ok()? {
+            Boundary::Semicolon { end: item_end } => item_end,
+            Boundary::End => return None,
+            Boundary::Block { open, close } => {
+                if target <= open {
+                    return None;
+                }
+                if target >= close {
+                    start = close + 1;
+                    continue;
+                }
+                let prelude = trim_leading_css_trivia(&input[start..open]).trim_end();
+                let at_rule = prelude.starts_with('@');
+                if in_style_rule
+                    || prelude.is_empty()
+                    || (at_rule
+                        && (is_declaration_at_rule(prelude) || is_keyframes_at_rule(prelude)))
+                {
+                    return None;
+                }
+                in_style_rule = !at_rule;
+                start = open + 1;
+                end = close;
+                continue;
+            }
+        };
+
+        if target < item_end {
+            if !in_style_rule {
+                return None;
+            }
+            return parse_apply_candidates(&input[start..item_end], start)
+                .ok()?
+                .candidates
+                .into_iter()
+                .find(|candidate| candidate.span().contains(offset));
+        }
+        start = item_end;
+    }
+    None
 }
 
 /// Transforms explicit `@apply` directives using the active compiler configuration.
@@ -1233,6 +1326,9 @@ fn split_apply_tokens(body: &str, offset: usize) -> Result<Vec<ApplyCandidate>, 
                 continue;
             }
             if body[cursor..].starts_with("/*") {
+                if square == 0 && parentheses == 0 {
+                    break;
+                }
                 let Some(end) = body[cursor + 2..].find("*/") else {
                     return Err(ParseFailure::new(offset + cursor, "unterminated CSS comment"));
                 };
@@ -1295,17 +1391,8 @@ fn skip_trivia(input: &str, mut cursor: usize) -> Result<usize, ParseFailure> {
 }
 
 fn find_apply_keyword(raw: &str) -> Option<usize> {
-    let trimmed_start = raw.len() - trim_leading_css_trivia(raw).len();
-    let rest = &raw[trimmed_start..];
-    if !rest.starts_with("@apply") {
-        return None;
-    }
-    let boundary = rest["@apply".len()..].chars().next();
-    if boundary.is_none_or(|character| character.is_whitespace() || character == ';') {
-        Some(trimmed_start)
-    } else {
-        None
-    }
+    let trimmed_start = leading_css_trivia_end(raw);
+    directive_body(&raw[trimmed_start..], "@apply").map(|_| trimmed_start)
 }
 
 fn trim_leading_css_trivia(input: &str) -> &str {
@@ -1511,7 +1598,6 @@ fn validate_css_tokens(content: &str) -> Result<(), ParseFailure> {
 // cssparser's expect_no_error_token recurses without a depth budget and
 // accepts EOF as an implicit close. Require explicit closing delimiters.
 fn validate_block(parser: &mut Parser<'_, '_>, depth: u32) -> Result<(), ParseFailure> {
-    use cssparser::Token;
     loop {
         let start = parser.position().byte_index();
         match parser.next_including_whitespace_and_comments() {
@@ -2874,6 +2960,21 @@ mod tests {
     }
 
     #[test]
+    fn apply_lookup_ignores_leading_bom_without_shifting_candidate_spans() {
+        let source = "\u{feff}@media (min-width: 30rem) { .card { @apply flex; } }";
+        let start = u32::try_from(source.find("flex").unwrap()).unwrap();
+        let end = start + 4;
+        for offset in start..end {
+            let candidate = super::apply_candidate_at_offset(source, offset).unwrap();
+            assert_eq!(candidate.raw(), "flex");
+            assert_eq!(candidate.span(), Span::new(start, end).unwrap());
+        }
+        for offset in [0, 1, 2, start - 1, end] {
+            assert!(super::apply_candidate_at_offset(source, offset).is_none());
+        }
+    }
+
+    #[test]
     fn byte_order_mark_never_blocks_directive_recognition() {
         let output = transform("\u{feff}@reference \"./recipes.css\";\n.rule { color: red; }");
 
@@ -2903,9 +3004,76 @@ mod tests {
     }
 
     #[test]
+    fn build_directives_follow_css_token_boundaries() {
+        let output = transform(
+            r#"@plugin"./plug\69 n.json"; @reference/* note */"./recipes.css";
+            @source'../src'; @source/**/inline("flex p-4")/**/; .rule { color: red; }"#,
+        );
+
+        assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+        let directives = output.build_directives();
+        assert_eq!(directives.plugins, ["./plugin.json"]);
+        assert_eq!(directives.references, ["./recipes.css"]);
+        assert_eq!(
+            directives.sources,
+            [SourceDirective::Path("../src".into()), SourceDirective::Inline("flex p-4".into())]
+        );
+        assert_eq!(output.css().trim(), ".rule{color:red;}");
+    }
+
+    #[test]
+    fn build_directive_names_do_not_consume_non_ascii_whitespace() {
+        for keyword in ["@plugin", "@source", "@reference"] {
+            for suffix in ["\u{a0}", "Suffix", "-more", r"\61"] {
+                let css = format!(r#"{keyword}{suffix}"./src"; @source "./keep";"#);
+                let output = transform(&css);
+                assert!(output.diagnostics().is_empty(), "{css}");
+                assert!(output.build_directives().plugins.is_empty(), "{css}");
+                assert!(output.build_directives().references.is_empty(), "{css}");
+                assert_eq!(
+                    output.build_directives().sources,
+                    [SourceDirective::Path("./keep".into())],
+                    "{css}",
+                );
+                assert!(output.css().starts_with(&format!("{keyword}{suffix}")), "{css}");
+            }
+        }
+    }
+
+    #[test]
+    fn build_directive_strings_do_not_start_comments_or_end_statements() {
+        let directives = extract_build_directives(
+            r#"@source "not/* a comment; still a path"; @source inline('/* more'); @reference "./next";"#,
+        )
+        .expect("extract directives after quoted comment markers");
+
+        assert_eq!(
+            directives.sources,
+            [
+                SourceDirective::Path("not/* a comment; still a path".into()),
+                SourceDirective::Inline("/* more".into())
+            ]
+        );
+        assert_eq!(directives.references, ["./next"]);
+    }
+
+    #[test]
+    fn apply_accepts_comments_next_to_keyword_and_between_candidates() {
+        let output = transform(".rule { @apply/* before */flex/**/p-4; }");
+        assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+        assert!(!output.css().contains("@apply"), "{}", output.css());
+        assert!(output.css().contains("display:flex;"), "{}", output.css());
+        assert!(output.css().contains("padding:1rem;"), "{}", output.css());
+    }
+
+    #[test]
     fn rejects_malformed_build_directives() {
         assert!(extract_build_directives("@plugin ./plugin.json;").is_err());
         assert!(extract_build_directives("@source not \"../src\";").is_err());
+        assert!(extract_build_directives(r#"@reference"one" "two";"#).is_err());
+        assert!(extract_build_directives(r#"@source/**/inline("one" "two");"#).is_err());
+        assert!(extract_build_directives(r#"@source inline("one") trailing;"#).is_err());
+        assert!(extract_build_directives(r#"@source inline("one" /**/  "#).is_err());
     }
 
     #[test]
