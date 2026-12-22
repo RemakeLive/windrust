@@ -489,7 +489,9 @@ pub fn parse_css(input: &str) -> Result<ConfigFile, ConfigError> {
                 .map_or(body.len(), |(offset, _)| offset);
             let at_name = body.get(..name_end).unwrap_or_default();
             let prelude = body.get(name_end..).unwrap_or_default().trim();
-            if at_name.is_empty() || prelude.is_empty() {
+            if at_name.is_empty()
+                || (prelude.is_empty() && !at_name.eq_ignore_ascii_case("starting-style"))
+            {
                 return Err(ConfigError::InvalidCss(format!(
                     "@variant `{name}` has an invalid at-rule"
                 )));
@@ -1397,6 +1399,18 @@ mod tests {
             );
         }
         assert!(parse_json(r#"{"variants":{"startup":{"type":"atRule","name":"starting-style","prelude":"","order":4}}}"#).is_ok());
+    }
+
+    #[test]
+    fn css_variant_wrappers_allow_only_starting_style_without_a_prelude() {
+        let config = super::parse_css("@variant startup (@starting-style);").unwrap();
+        assert_eq!(
+            config.variants().get("startup"),
+            Some(&windrust_variants::VariantDefinition::at_rule("starting-style", "", 400))
+        );
+        assert!(super::parse_css("@variant invalid (@supports);").is_err());
+        assert!(super::parse_css("@variant invalid (@starting-style example);").is_err());
+        assert!(super::parse_css("@variant valid (@supports (display: grid));").is_ok());
     }
 
     #[test]
