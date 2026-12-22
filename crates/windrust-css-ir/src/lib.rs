@@ -960,6 +960,15 @@ fn document_prefix(selector: &str) -> Option<usize> {
     })
 }
 
+fn trim_leading_selector_trivia(mut selector: &str) -> &str {
+    loop {
+        selector = selector.trim_start_matches(is_css_whitespace);
+        let Some(comment) = selector.strip_prefix("/*") else { return selector };
+        let Some(end) = comment.find("*/") else { return selector };
+        selector = &comment[end + 2..];
+    }
+}
+
 fn scope_complex_selector(scope: &str, selector: &str) -> String {
     let original = trim_selector(selector);
     let mut rest = original;
@@ -971,18 +980,21 @@ fn scope_complex_selector(scope: &str, selector: &str) -> String {
             .map_or(compound.len(), |(offset, _)| offset);
         scoped.push_str(&compound[..end]);
         rest = compound[end..].trim_start_matches(is_css_whitespace);
-        if rest.starts_with(['+', '~']) {
+        let next = trim_leading_selector_trivia(rest);
+        if next.starts_with(['+', '~']) {
             // A document element's sibling is outside its subtree. Preserve the original
             // selector specificity without making the scoped selector match anything.
             return format!("{scope} :is({original}):not(*)");
         }
-        if let Some(child) = rest.strip_prefix('>') {
-            let child = child.trim_start_matches(is_css_whitespace);
+        if let Some(child) = next.strip_prefix('>') {
+            let child = trim_leading_selector_trivia(child);
             if document_prefix(child).is_some() {
                 rest = child;
             } else {
                 break;
             }
+        } else if document_prefix(next).is_some() {
+            rest = next;
         }
     }
     if !rest.is_empty() {
@@ -2059,6 +2071,9 @@ mod scope_tests {
             ("HTML.night>BoDy.dark > .x", ".scope.night.dark > .x"),
             ("html > body .x", ".scope .x"),
             ("html>body", ".scope"),
+            ("html >/**/ body.dark .x", ".scope.dark .x"),
+            ("html /* between */ body.dark > .x", ".scope.dark > .x"),
+            ("html /* before child */ > .x", ".scope /* before child */ > .x"),
             (r#"html[lang="en US"] > body:is(.a, .b) .x"#, r#".scope[lang="en US"]:is(.a, .b) .x"#),
             (r"html.dark\ mode body.foo\>bar", r".scope.dark\ mode.foo\>bar"),
             ("body > .card", ".scope > .card"),
