@@ -333,25 +333,20 @@ fn extract_source<'source>(
         }
         let mut skipped = (has_literal_dollar || (html_attribute && scan.contains("${")))
             .then(|| interpolation_like_words(scan).peekable());
-        // HTML splits class names on ASCII whitespace, not Unicode whitespace.
-        // If the broad scanner splits a word at a non-ASCII space, neither
-        // fragment matches the browser's class token.
-        let mut unicode_space_words =
-            (scan != region).then(|| unicode_space_class_words(scan).peekable());
         for token in scan_checked(scan).map_err(|_| ExtractionError::SourceTooLarge)? {
-            if let Some(words) = &mut unicode_space_words {
-                let start = token.span().start() as usize;
-                let end = token.span().end() as usize;
-                while words.peek().is_some_and(|word| word.end <= start) {
-                    words.next();
-                }
-                if words.peek().is_some_and(|word| word.start < end) {
-                    continue;
-                }
+            let start = token.span().start() as usize;
+            let end = token.span().end() as usize;
+            // A browser class word must be bounded by ASCII whitespace. The
+            // broader scanner can otherwise emit fragments around decoded
+            // punctuation or Unicode spaces which are not HTML delimiters.
+            if scan != region
+                && (scan[..start].bytes().next_back().is_some_and(|byte| !is_html_space(byte))
+                    || scan.as_bytes().get(end).is_some_and(|&byte| !is_html_space(byte))
+                    || token.raw().bytes().any(is_html_space))
+            {
+                continue;
             }
             if let Some(skipped) = &mut skipped {
-                let start = token.span().start() as usize;
-                let end = token.span().end() as usize;
                 while skipped.peek().is_some_and(|word| word.end <= start) {
                     skipped.next();
                 }
@@ -431,18 +426,8 @@ fn collect_helpers<'a>(
     }
 }
 
-fn is_html_space(character: char) -> bool {
-    matches!(character, ' ' | '\t' | '\n' | '\r' | '\u{000c}')
-}
-
-fn unicode_space_class_words(source: &str) -> impl Iterator<Item = Range<usize>> + '_ {
-    let mut cursor = 0;
-    source.split(is_html_space).filter_map(move |word| {
-        let start = cursor;
-        let end = start + word.len();
-        cursor = end + 1;
-        word.chars().any(|ch| ch.is_whitespace() && !is_html_space(ch)).then_some(start..end)
-    })
+fn is_html_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
 }
 
 fn interpolation_like_words(source: &str) -> impl Iterator<Item = Range<usize>> + '_ {
@@ -1129,15 +1114,17 @@ mod tests {
 
     #[test]
     fn encoded_unicode_spaces_do_not_become_ascii_class_delimiters() {
-        let source = r#"<div class="p-4&nbsp;flex m-2&#x2003;grid mt-4&#x0b;hidden w-2&Tab;h-3">"#;
+        let source = r#"<div class="p-4&nbsp;flex m-2&#x2003;grid mt-4&#x0b;hidden p-8&copy;block w-2&Tab;h-3 content-[&quot;A&nbsp;B&quot;]">"#;
         for mode in [ExtractionMode::Static, ExtractionMode::Hybrid] {
             let candidates = extract_with_mode(source, mode, Framework::Html).unwrap();
             let candidates = candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>();
-            for invalid in ["p-4", "flex", "m-2", "grid", "mt-4", "hidden", "nbsp"] {
+            for invalid in ["p-4", "flex", "m-2", "grid", "mt-4", "hidden", "p-8", "block", "nbsp"]
+            {
                 assert!(!candidates.contains(&invalid), "{candidates:?}");
             }
             assert!(candidates.contains(&"w-2"), "{candidates:?}");
             assert!(candidates.contains(&"h-3"), "{candidates:?}");
+            assert!(candidates.contains(&"content-[&quot;A&nbsp;B&quot;]"), "{candidates:?}");
         }
     }
 
