@@ -174,6 +174,8 @@ export interface CandidateInput {
   readonly end: number;
   /** Extraction mode that produced this candidate. */
   readonly extractionMode?: "text" | "static" | "ast" | "hybrid";
+  /** Whether to decode HTML character references in the exact source slice. */
+  readonly htmlAttribute?: boolean;
 }
 
 /** Browser capability targets supported by the compiler adapter. */
@@ -240,7 +242,8 @@ export class Compiler {
       raw: candidate.raw,
       start: candidate.start,
       end: candidate.end,
-      extractionMode: candidate.extractionMode
+      extractionMode: candidate.extractionMode,
+      ...(candidate.htmlAttribute === undefined ? {} : { htmlAttribute: candidate.htmlAttribute })
     }));
   }
 

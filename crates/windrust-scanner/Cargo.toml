@@ -9,6 +9,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+web_atoms = "=0.2.6"
 windrust-span = { version = "0.2.0", path = "../windrust-span" }
 
 [dev-dependencies]

@@ -6,6 +6,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod html_attribute;
+
+pub use html_attribute::{decode_html_attribute, DecodedHtmlAttribute};
+
 use windrust_span::{validate_source_len, SourceSizeError, Span};
 
 /// Source-discovery strategy used to produce candidate tokens.

@@ -51,6 +51,9 @@ pub struct ProtocolCandidate {
     /// Optional extraction mode supplied by an AST/static host.
     #[serde(rename = "extractionMode", default, skip_serializing_if = "Option::is_none")]
     pub extraction_mode: Option<String>,
+    /// Whether the exact source slice contains HTML attribute character references.
+    #[serde(rename = "htmlAttribute", default, skip_serializing_if = "Option::is_none")]
+    pub html_attribute: Option<bool>,
 }
 
 /// A versioned compiler request.
@@ -465,7 +468,8 @@ impl ProtocolSession {
                                     })?)
                                 }
                             };
-                            let input = CandidateInput::new(candidate.raw, span);
+                            let input = CandidateInput::new(candidate.raw, span)
+                                .with_html_attribute(candidate.html_attribute.unwrap_or(false));
                             Ok(match mode {
                                 Some(mode) => input.with_extraction_mode(mode),
                                 None => input,
@@ -2151,8 +2155,13 @@ mod tests {
             Err(ProtocolError::RequestTooLarge { length: actual }) if actual == length + 3
         ));
         let count = MAX_REQUEST_CANDIDATES + 1;
-        let candidate =
-            ProtocolCandidate { raw: String::new(), start: 0, end: 0, extraction_mode: None };
+        let candidate = ProtocolCandidate {
+            raw: String::new(),
+            start: 0,
+            end: 0,
+            extraction_mode: None,
+            html_attribute: None,
+        };
         assert!(matches!(
             session.handle(ProtocolRequest::UpdateSource {
                 id: "app".to_owned(),
@@ -2388,6 +2397,7 @@ mod tests {
             start: 0,
             end: 3,
             extraction_mode: Some("ast".to_owned()),
+            html_attribute: None,
         };
         let encoded = serde_json::to_string(&candidate).expect("candidate serializes");
         assert!(encoded.contains("\"extractionMode\":\"ast\""));

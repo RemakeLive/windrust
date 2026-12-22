@@ -15,7 +15,7 @@ use std::{
 use serde::Serialize;
 use windrust_css_ir::{CssDeclaration, CssDocument, CssRule, CssSerializationMode, OrderKey};
 use windrust_diagnostics::{Diagnostic, DiagnosticBag, DiagnosticCode, Severity};
-use windrust_scanner::{scan_checked, ExtractionMode};
+use windrust_scanner::{decode_html_attribute, scan_checked, ExtractionMode};
 use windrust_span::{validate_source_len, SourceSizeError};
 use windrust_span::{SourceId, Span};
 use windrust_syntax::{
@@ -691,6 +691,7 @@ pub struct CandidateInput {
     raw: String,
     span: Span,
     mode: ExtractionMode,
+    html_attribute: bool,
 }
 
 /// Provenance for one candidate in an incremental source index.
@@ -766,13 +767,21 @@ impl CandidateInput {
     /// Creates a candidate from its source text and byte span.
     #[must_use]
     pub fn new(raw: impl Into<String>, span: Span) -> Self {
-        Self { raw: raw.into(), span, mode: ExtractionMode::Text }
+        Self { raw: raw.into(), span, mode: ExtractionMode::Text, html_attribute: false }
     }
 
     /// Marks this candidate as produced by a particular extraction mode.
     #[must_use]
     pub const fn with_extraction_mode(mut self, mode: ExtractionMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Interprets the verified original bytes as a class from an HTML attribute.
+    /// Character references are decoded by the compiler, not supplied by the host.
+    #[must_use]
+    pub const fn with_html_attribute(mut self, html_attribute: bool) -> Self {
+        self.html_attribute = html_attribute;
         self
     }
 
@@ -1015,7 +1024,12 @@ impl Compiler {
         for candidate in candidates {
             validate_candidate(&source, &candidate)?;
             candidates_found += 1;
-            new_candidates.entry(candidate.raw.clone()).or_default().push(candidate.span);
+            let class = if candidate.html_attribute {
+                decode_html_attribute(&candidate.raw).text().to_owned()
+            } else {
+                candidate.raw
+            };
+            new_candidates.entry(class).or_default().push(candidate.span);
             origins.push(CandidateOrigin {
                 source_id: source_id.clone(),
                 span: candidate.span,
@@ -4625,6 +4639,32 @@ mod tests {
         assert!(output.diagnostics().iter().any(|diagnostic| {
             diagnostic.code().as_str() == "syntax.unexpected-trailing-characters"
         }));
+    }
+
+    #[test]
+    fn html_attribute_candidates_resolve_from_verified_original_source_bytes() {
+        let mut compiler = Compiler::new(CompilerConfig::new());
+        let source_id = SourceId::new("template.html");
+        let source = "<div class='p&#45;4'>";
+        let start = source.find("p&#45;4").unwrap() as u32;
+        let span = Span::new(start, start + 7).unwrap();
+        compiler
+            .update_source_with_candidates(
+                SourceInput::new(source_id.clone(), source),
+                [CandidateInput::new("p&#45;4", span)
+                    .with_html_attribute(true)
+                    .with_extraction_mode(ExtractionMode::Static)],
+            )
+            .unwrap();
+        assert!(compiler.build().css().contains(".p-4"));
+        assert_eq!(compiler.candidate_origins(&source_id)[0].span, span);
+        assert!(matches!(
+            compiler.update_source_with_candidates(
+                SourceInput::new(source_id, source),
+                [CandidateInput::new("p-4", span).with_html_attribute(true)],
+            ),
+            Err(CompilerError::InvalidCandidateSpan { .. }),
+        ));
     }
 
     #[test]

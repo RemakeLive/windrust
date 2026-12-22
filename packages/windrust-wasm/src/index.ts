@@ -71,6 +71,8 @@ export interface CandidateInput {
   readonly start: number;
   readonly end: number;
   readonly extractionMode?: "text" | "static" | "ast" | "hybrid";
+  /** Whether to decode HTML character references in the exact source slice. */
+  readonly htmlAttribute?: boolean;
 }
 
 /** A normalized stylesheet transformation result from WASM. */

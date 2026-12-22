@@ -95,6 +95,12 @@ Use complete class names in JavaScript source. The SWC extractor can split a lit
 whitespace escapes, but skips literals containing other JavaScript escapes or line continuations
 rather than reporting a class whose spelling does not match its source span.
 
+Static HTML-like class attributes also support named and numeric character references.
+For example, <code>class="p&amp;#45;4&amp;Tab;hover&amp;colon;bg-red-500"</code> generates
+the same two classes as <code>class="p-4 hover:bg-red-500"</code>. Diagnostics retain
+offsets into the original encoded bytes. The generic text scanner does not interpret HTML
+references; JSX/JavaScript expressions and interactive editor hover are unaffected.
+
 ## Include extra sources with the CLI
 
 A directory input is recursive. The CLI skips nested directories such as `node_modules`,

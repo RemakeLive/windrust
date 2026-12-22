@@ -1366,42 +1366,50 @@ fn extract_candidates(
         Some("js") | Some("mjs") | Some("cjs") => extract_swc(content, SwcSourceKind::JavaScript)
             .map_err(|error| extraction_error(path, error))?
             .into_iter()
-            .map(|candidate| (candidate.raw(), candidate.span()))
+            .map(|candidate| (candidate.raw(), candidate.span(), false))
             .collect::<Vec<_>>(),
         Some("jsx") | Some("mjsx") | Some("cjsx") => extract_swc(content, SwcSourceKind::Jsx)
             .map_err(|error| extraction_error(path, error))?
             .into_iter()
-            .map(|candidate| (candidate.raw(), candidate.span()))
+            .map(|candidate| (candidate.raw(), candidate.span(), false))
             .collect::<Vec<_>>(),
         Some("ts") | Some("mts") | Some("cts") => extract_swc(content, SwcSourceKind::TypeScript)
             .map_err(|error| extraction_error(path, error))?
             .into_iter()
-            .map(|candidate| (candidate.raw(), candidate.span()))
+            .map(|candidate| (candidate.raw(), candidate.span(), false))
             .collect::<Vec<_>>(),
         Some("tsx") | Some("mtsx") | Some("ctsx") => extract_swc(content, SwcSourceKind::Tsx)
             .map_err(|error| extraction_error(path, error))?
             .into_iter()
-            .map(|candidate| (candidate.raw(), candidate.span()))
+            .map(|candidate| (candidate.raw(), candidate.span(), false))
             .collect::<Vec<_>>(),
         Some("vue") => extract_for_framework(content, Framework::Vue)
             .map_err(|error| extraction_error(path, error))?
             .into_iter()
-            .map(|candidate| (candidate.raw(), candidate.span()))
+            .map(|candidate| {
+                (candidate.raw(), candidate.span(), candidate.needs_html_attribute_decoding())
+            })
             .collect::<Vec<_>>(),
         Some("svelte") => extract_for_framework(content, Framework::Svelte)
             .map_err(|error| extraction_error(path, error))?
             .into_iter()
-            .map(|candidate| (candidate.raw(), candidate.span()))
+            .map(|candidate| {
+                (candidate.raw(), candidate.span(), candidate.needs_html_attribute_decoding())
+            })
             .collect::<Vec<_>>(),
         Some("astro") => extract_for_framework(content, Framework::Astro)
             .map_err(|error| extraction_error(path, error))?
             .into_iter()
-            .map(|candidate| (candidate.raw(), candidate.span()))
+            .map(|candidate| {
+                (candidate.raw(), candidate.span(), candidate.needs_html_attribute_decoding())
+            })
             .collect::<Vec<_>>(),
         _ => extract_for_framework(content, Framework::Html)
             .map_err(|error| extraction_error(path, error))?
             .into_iter()
-            .map(|candidate| (candidate.raw(), candidate.span()))
+            .map(|candidate| {
+                (candidate.raw(), candidate.span(), candidate.needs_html_attribute_decoding())
+            })
             .collect::<Vec<_>>(),
     };
     let mode = match extension.as_deref() {
@@ -1413,8 +1421,10 @@ fn extract_candidates(
     };
     Ok(candidates
         .into_iter()
-        .map(|(raw, span)| {
-            windrust_compiler::CandidateInput::new(raw, span).with_extraction_mode(mode)
+        .map(|(raw, span, html_attribute)| {
+            windrust_compiler::CandidateInput::new(raw, span)
+                .with_extraction_mode(mode)
+                .with_html_attribute(html_attribute)
         })
         .collect())
 }

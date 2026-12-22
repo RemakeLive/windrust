@@ -12,7 +12,7 @@
 use std::{collections::BTreeSet, error::Error, fmt, ops::Range, sync::OnceLock};
 
 use regex::Regex;
-use windrust_scanner::{scan_checked, ExtractionMode};
+use windrust_scanner::{decode_html_attribute, scan_checked, ExtractionMode};
 use windrust_span::{validate_source_len, SourceSizeError, Span};
 
 /// Framework syntax that can be statically extracted without evaluating application code.
@@ -35,6 +35,7 @@ pub struct ExtractedCandidate<'source> {
     raw: &'source str,
     span: Span,
     mode: ExtractionMode,
+    html_attribute: bool,
 }
 
 /// An extraction mode that cannot be fulfilled by this language-agnostic crate.
@@ -101,13 +102,25 @@ impl<'source> ExtractedCandidate<'source> {
     /// Creates an extracted candidate from source text and a validated span.
     #[must_use]
     const fn new(raw: &'source str, span: Span) -> Self {
-        Self { raw, span, mode: ExtractionMode::Static }
+        Self { raw, span, mode: ExtractionMode::Static, html_attribute: false }
     }
 
     /// Creates an extracted candidate with an explicit discovery mode.
     #[must_use]
     const fn with_mode(raw: &'source str, span: Span, mode: ExtractionMode) -> Self {
-        Self { raw, span, mode }
+        Self { raw, span, mode, html_attribute: false }
+    }
+
+    const fn as_mode(mut self, mode: ExtractionMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Whether this candidate comes from a static HTML attribute and contains
+    /// character references that must be decoded before resolving the class.
+    #[must_use]
+    pub const fn needs_html_attribute_decoding(self) -> bool {
+        self.html_attribute
     }
 
     /// Returns the candidate text exactly as it appeared in the source.
@@ -145,20 +158,28 @@ pub fn extract_with_mode(
             .collect()),
         ExtractionMode::Static => Ok(extract_for_framework(source, framework)?
             .into_iter()
-            .map(|candidate| ExtractedCandidate::with_mode(candidate.raw(), candidate.span(), mode))
+            .map(|candidate| candidate.as_mode(mode))
             .collect()),
         ExtractionMode::Ast => Err(ExtractionError::AstRequiresHostExtractor),
         ExtractionMode::Hybrid => {
-            let mut candidates = extract_with_mode(source, ExtractionMode::Static, framework)?
+            let mut decoded = Vec::new();
+            let mut candidates = extract_source(source, framework, false, Some(&mut decoded))?
                 .into_iter()
-                .map(|candidate| {
-                    ExtractedCandidate::with_mode(candidate.raw(), candidate.span(), mode)
-                })
+                .map(|candidate| candidate.as_mode(mode))
                 .collect::<Vec<_>>();
             let mut seen =
                 candidates.iter().map(|candidate| candidate.span()).collect::<BTreeSet<_>>();
+            normalize_ranges(&mut decoded);
+            // Static decoding owns the source bytes of a complete encoded class.
+            // Do not add raw entity fragments from the text pass as extra classes.
             for candidate in extract_with_mode(source, ExtractionMode::Text, framework)? {
-                if seen.insert(candidate.span()) {
+                let index =
+                    decoded.partition_point(|span| span.end <= candidate.span.start() as usize);
+                if !decoded
+                    .get(index)
+                    .is_some_and(|span| span.start < candidate.span.end() as usize)
+                    && seen.insert(candidate.span())
+                {
                     candidates.push(ExtractedCandidate::with_mode(
                         candidate.raw(),
                         candidate.span(),
@@ -183,7 +204,7 @@ pub fn extract_with_mode(
 /// Returns [`ExtractionError::SourceTooLarge`] when the source exceeds the representable size
 /// limit, or a script error when an identified script cannot be parsed.
 pub fn extract(source: &str) -> Result<Vec<ExtractedCandidate<'_>>, ExtractionError> {
-    extract_source(source, Framework::Html, true)
+    extract_source(source, Framework::Html, true, None)
 }
 
 /// Extracts candidates using the static class forms of a supported framework template.
@@ -201,14 +222,15 @@ pub fn extract_for_framework(
     source: &str,
     framework: Framework,
 ) -> Result<Vec<ExtractedCandidate<'_>>, ExtractionError> {
-    extract_source(source, framework, false)
+    extract_source(source, framework, false, None)
 }
 
-fn extract_source(
-    source: &str,
+fn extract_source<'source>(
+    source: &'source str,
     framework: Framework,
     standalone_script: bool,
-) -> Result<Vec<ExtractedCandidate<'_>>, ExtractionError> {
+    mut decoded_regions: Option<&mut Vec<Range<usize>>>,
+) -> Result<Vec<ExtractedCandidate<'source>>, ExtractionError> {
     validate_source_len(source.len())
         .map_err(|_: SourceSizeError| ExtractionError::SourceTooLarge)?;
     let template = template_regions(source, framework, standalone_script);
@@ -295,14 +317,23 @@ fn extract_source(
     }
 
     normalize_ranges(&mut ranges);
-    for (range, has_literal_dollar) in ranges
+    for (range, has_literal_dollar, html_attribute) in ranges
         .into_iter()
-        .map(|range| (range, false))
-        .chain(template.literal_dollar_classes.into_iter().map(|range| (range, true)))
+        .map(|range| (range, false, false))
+        .chain(template.html_classes.into_iter().map(|range| (range, false, true)))
+        .chain(template.literal_dollar_classes.into_iter().map(|range| (range, true, true)))
     {
         let Some(region) = source.get(range.clone()) else { continue };
-        let mut skipped = has_literal_dollar.then(|| interpolation_like_words(region).peekable());
-        for token in scan_checked(region).map_err(|_| ExtractionError::SourceTooLarge)? {
+        let decoded = html_attribute.then(|| decode_html_attribute(region));
+        let scan = decoded.as_ref().map_or(region, |decoded| decoded.text());
+        if scan != region {
+            if let Some(regions) = decoded_regions.as_mut() {
+                regions.push(range.clone());
+            }
+        }
+        let mut skipped = (has_literal_dollar || (html_attribute && scan.contains("${")))
+            .then(|| interpolation_like_words(scan).peekable());
+        for token in scan_checked(scan).map_err(|_| ExtractionError::SourceTooLarge)? {
             if let Some(skipped) = &mut skipped {
                 let start = token.span().start() as usize;
                 let end = token.span().end() as usize;
@@ -323,9 +354,29 @@ fn extract_source(
                     continue;
                 }
             }
-            if let Some(span) = translate_span(token.span(), range.start) {
+            if let Some(decoded) = &decoded {
+                let offsets = token.span().start() as usize..token.span().end() as usize;
+                let Some(original) = decoded.source_range(offsets) else { continue };
+                let Some(raw) = region.get(original.clone()) else { continue };
+                let Some(local_span) = Span::new(original.start as u32, original.end as u32) else {
+                    continue;
+                };
+                let Some(span) = translate_span(local_span, range.start) else { continue };
+                // A bare legacy reference can depend on its following byte. Only
+                // accept a mapped token if its independent source slice decodes
+                // to the exact class seen in the complete attribute.
+                if decode_html_attribute(raw).text() != token.raw() {
+                    continue;
+                }
                 if seen.insert(span) {
-                    candidates.push(ExtractedCandidate::new(token.raw(), span));
+                    let mut candidate = ExtractedCandidate::new(raw, span);
+                    candidate.html_attribute = raw != token.raw();
+                    candidates.push(candidate);
+                }
+            } else if let Some(span) = translate_span(token.span(), range.start) {
+                let offsets = token.span().start() as usize..token.span().end() as usize;
+                if let Some(raw) = region.get(offsets).filter(|_| seen.insert(span)) {
+                    candidates.push(ExtractedCandidate::new(raw, span));
                 }
             }
         }
@@ -414,6 +465,7 @@ fn normalize_ranges(ranges: &mut Vec<Range<usize>>) {
 #[derive(Default)]
 struct TemplateRegions {
     classes: Vec<Range<usize>>,
+    html_classes: Vec<Range<usize>>,
     literal_dollar_classes: Vec<Range<usize>>,
     vue_bindings: Vec<Range<usize>>,
     #[cfg(feature = "script-extraction")]
@@ -690,7 +742,7 @@ fn record_attribute(
             } else if is_static_class_attribute(name) {
                 let Some(value) = source.get(contents.clone()) else { return };
                 if !value.contains("${") {
-                    regions.classes.push(contents);
+                    regions.html_classes.push(contents);
                 } else if matches!(framework, Framework::Html | Framework::Astro) {
                     regions.literal_dollar_classes.push(contents);
                 }
@@ -698,7 +750,7 @@ fn record_attribute(
         }
         AttributeValue::Unquoted(contents) if is_static_class_attribute(name) => {
             if source.get(contents.clone()).is_some_and(|value| !value.contains("${")) {
-                regions.classes.push(contents);
+                regions.html_classes.push(contents);
             }
         }
         AttributeValue::Expression(contents)
@@ -1009,6 +1061,41 @@ mod tests {
             candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>(),
             ["active", "hidden"]
         );
+    }
+
+    #[test]
+    fn class_attributes_decode_references_without_losing_source_provenance() {
+        let source =
+            r#"<div class="p&#45;4&Tab;hover&colon;bg-red-500 grid &fjlig;"><div class=m&#45;2>"#;
+        let samples = ["p&#45;4", "hover&colon;bg-red-500", "grid", "&fjlig;", "m&#45;2"];
+        for mode in [ExtractionMode::Static, ExtractionMode::Hybrid] {
+            let candidates = extract_with_mode(source, mode, Framework::Html).unwrap();
+            let decoded = candidates
+                .iter()
+                .filter(|candidate| samples.contains(&candidate.raw()))
+                .map(|candidate| {
+                    let span = candidate.span();
+                    assert_eq!(
+                        &source[span.start() as usize..span.end() as usize],
+                        candidate.raw()
+                    );
+                    (candidate.raw(), candidate.needs_html_attribute_decoding())
+                })
+                .collect::<Vec<_>>();
+            assert!(candidates
+                .iter()
+                .all(|candidate| !matches!(candidate.raw(), "colon" | "45" | "Tab")));
+            assert_eq!(
+                decoded,
+                [
+                    ("p&#45;4", true),
+                    ("hover&colon;bg-red-500", true),
+                    ("grid", false),
+                    ("&fjlig;", true),
+                    ("m&#45;2", true)
+                ]
+            );
+        }
     }
 
     #[test]

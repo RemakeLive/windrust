@@ -3,7 +3,7 @@ import type {
   SourceDirective, StylesheetResult, ValidationResult
 } from "./index.js";
 
-const CANDIDATE_KEYS = new Set(["raw", "start", "end", "extractionMode"]);
+const CANDIDATE_KEYS = new Set(["raw", "start", "end", "extractionMode", "htmlAttribute"]);
 const EXTRACTION_MODES = new Set(["text", "static", "ast", "hybrid"]);
 const BROWSER_TARGETS = ["modern", "evergreen", "safari-15", "safari15", "legacy"];
 
@@ -61,6 +61,7 @@ export function validateCandidateInputs(
     if (!Object.hasOwn(candidate, "raw") || !Object.hasOwn(candidate, "start") || !Object.hasOwn(candidate, "end")
       || typeof candidate.raw !== "string" || !u32(candidate.start) || !u32(candidate.end)
       || candidate.start > candidate.end || candidate.end > byteLength
+      || (candidate.htmlAttribute !== undefined && typeof candidate.htmlAttribute !== "boolean")
       || (candidate.extractionMode !== undefined
         && (typeof candidate.extractionMode !== "string" || !EXTRACTION_MODES.has(candidate.extractionMode)))) {
       throw new TypeError("invalid candidate input");

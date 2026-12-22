@@ -920,6 +920,7 @@ fn extract_candidates(
             .map(|candidate| {
                 CandidateInput::new(candidate.raw(), candidate.span())
                     .with_extraction_mode(ExtractionMode::Static)
+                    .with_html_attribute(candidate.needs_html_attribute_decoding())
             })
             .collect()),
     }
