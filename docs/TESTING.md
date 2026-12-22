@@ -14,10 +14,21 @@ The action selects the binary from the [Forge v0.2.2 release](https://github.com
 Review the upstream source and archive checksums together on upgrades. The checksum
 establishes the artifact identity. It cannot establish what code the upstream built.
 
-The workflow passes `--locked` to preserve Cargo.lock and `--no-store` to disable Forge's
-artifact store. It disables fallback to LLVM for Forge builds. Formatting uses the
-toolchain's rustfmt directly because it does not run code generation. To reproduce the
-independent checks with the same Rust version as Forge, run these commands from a clean checkout.
+The workflow passes `--locked` to preserve Cargo.lock and disables fallback to LLVM
+for Forge code-generation builds. The stable test job restores Forge's compiled-unit
+store, keyed by the pinned toolchain and lockfile. Only successful trusted main pushes
+save it; benchmark measurements retain `--no-store`. The separate packaging job
+uses `forge package --locked --workspace`, which still verifies the normalized package
+contents with Cargo. The Rust 1.88 lane remains independent.
+Formatting uses the toolchain's rustfmt directly.
+
+Linux builds its native binding once and the Bun suite uses that verified artifact.
+The macOS 26 Apple Silicon runner builds both macOS targets and tests the matching
+Node architecture (Intel through Rosetta), installing architecture-appropriate npm
+dependencies separately. Both target artifacts remain required for release assembly.
+
+To reproduce the independent checks with the same Rust version as Forge, run these
+commands from a clean checkout.
 
 ```sh
 cargo +1.100.1 fmt --all -- --check

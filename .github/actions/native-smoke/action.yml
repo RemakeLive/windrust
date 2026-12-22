@@ -1,0 +1,70 @@
+name: Native binding smoke
+description: Build, test, and upload the exact N-API target using its Node architecture.
+inputs:
+  target:
+    description: Rust target triple
+    required: true
+  node-arch:
+    description: Node architecture for executing the native smoke tests
+    required: true
+  binary:
+    description: Exact generated native binary filename
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 24
+        architecture: ${{ inputs.node-arch }}
+        cache: npm
+    - name: Verify Node architecture
+      shell: bash
+      env:
+        EXPECTED_ARCH: ${{ inputs.node-arch }}
+      run: |
+        node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error("Unexpected Node architecture: " + process.arch)'
+    - name: Install dependencies for this architecture
+      shell: bash
+      run: npm ci
+    - name: Build native target
+      shell: bash
+      env:
+        CARGO: ${{ env.WINDRUST_FORGE }}
+        TARGET: ${{ inputs.target }}
+      run: npm run build:native --workspace=@windrust/napi -- --target "$TARGET"
+    - name: Verify native binary architecture
+      if: runner.os == 'macOS'
+      shell: bash
+      env:
+        BINARY: ${{ inputs.binary }}
+        NODE_ARCH: ${{ inputs.node-arch }}
+      run: |
+        case "$NODE_ARCH" in
+          arm64) macho=arm64 ;;
+          x64) macho=x86_64 ;;
+          *) exit 1 ;;
+        esac
+        lipo -verify_arch "$macho" "packages/windrust-napi/$BINARY"
+        vtool -show-build "packages/windrust-napi/$BINARY"
+    - name: Build Node adapter
+      shell: bash
+      run: npm run build --workspace=@windrust/node
+    - name: Build Vite adapter
+      shell: bash
+      run: npm run build --workspace=@windrust/vite
+    - name: Run native adapter smoke tests
+      shell: bash
+      run: npm run test:native --workspace=@windrust/node
+    - name: Verify packed native artifacts
+      shell: bash
+      run: npm run smoke:packed-node -- --built-native
+    - name: Verify Vite production build
+      shell: bash
+      run: npm run smoke:vite
+    - name: Upload native release artifact
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: windrust-native-${{ inputs.target }}
+        path: packages/windrust-napi/${{ inputs.binary }}
+        if-no-files-found: error
