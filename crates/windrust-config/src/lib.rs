@@ -9,7 +9,8 @@ use serde::Deserialize;
 use windrust_css_ir::{BrowserTarget, CssSerializationMode};
 use windrust_theme::{Theme, ThemeBuilder, ThemeValidationError};
 use windrust_utilities::{
-    ColorKind, Dimension, SpacingEdge, UtilityDefinition, UtilityRegistry, ValueNamespace,
+    ColorKind, Dimension, FilterKind, MaskGradient, MaskKind, MaskStop, SpacingEdge,
+    TransformOperation, UtilityDefinition, UtilityRegistry, ValueNamespace,
 };
 use windrust_variants::{VariantDefinition, VariantRegistry};
 
@@ -1078,6 +1079,36 @@ enum RawUtilityDefinition {
         declarations: Vec<(String, String)>,
         order: u16,
     },
+    Flex {
+        order: u16,
+    },
+    LineClamp {
+        order: u16,
+    },
+    Filter {
+        kind: String,
+        #[serde(default)]
+        backdrop: bool,
+        order: u16,
+    },
+    DropShadow {
+        order: u16,
+    },
+    Transform {
+        operation: String,
+        order: u16,
+    },
+    Ring {
+        #[serde(default)]
+        offset: bool,
+        #[serde(default)]
+        inset: bool,
+        order: u16,
+    },
+    Reverse {
+        variable: String,
+        order: u16,
+    },
     Spacing {
         margin: bool,
         edge: String,
@@ -1107,6 +1138,44 @@ enum RawUtilityDefinition {
     GridColumns {
         order: u16,
     },
+    BorderWidth {
+        edge: String,
+        order: u16,
+    },
+    RadiusEdge {
+        edge: String,
+        order: u16,
+    },
+    Space {
+        edge: String,
+        order: u16,
+    },
+    Divide {
+        edge: String,
+        order: u16,
+    },
+    DivideStyleColor {
+        order: u16,
+    },
+    SizeBoth {
+        order: u16,
+    },
+    GridSpan {
+        row: bool,
+        order: u16,
+    },
+    GridLine {
+        row: bool,
+        start: bool,
+        order: u16,
+    },
+    Mask {
+        kind: RawMaskKind,
+        order: u16,
+    },
+    ObjectPosition {
+        order: u16,
+    },
     Functional {
         property: String,
         namespace: String,
@@ -1122,6 +1191,82 @@ enum RawUtilityDefinition {
         negative: bool,
         order: u16,
     },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+enum RawMaskKind {
+    LinearPosition {},
+    RadialSize {},
+    RadialPosition {},
+    ConicPosition {},
+    GradientStop { gradient: RawMaskGradient, stop: RawMaskStop },
+    EdgeStop { edge: RawMaskEdge, stop: RawMaskStop },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum RawMaskGradient {
+    Linear,
+    Radial,
+    Conic,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum RawMaskStop {
+    From,
+    To,
+}
+
+impl From<RawMaskStop> for MaskStop {
+    fn from(stop: RawMaskStop) -> Self {
+        match stop {
+            RawMaskStop::From => Self::From,
+            RawMaskStop::To => Self::To,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum RawMaskEdge {
+    X,
+    Y,
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+impl From<RawMaskKind> for MaskKind {
+    fn from(kind: RawMaskKind) -> Self {
+        match kind {
+            RawMaskKind::LinearPosition {} => Self::LinearPosition,
+            RawMaskKind::RadialSize {} => Self::RadialSize,
+            RawMaskKind::RadialPosition {} => Self::RadialPosition,
+            RawMaskKind::ConicPosition {} => Self::ConicPosition,
+            RawMaskKind::GradientStop { gradient, stop } => Self::GradientStop {
+                gradient: match gradient {
+                    RawMaskGradient::Linear => MaskGradient::Linear,
+                    RawMaskGradient::Radial => MaskGradient::Radial,
+                    RawMaskGradient::Conic => MaskGradient::Conic,
+                },
+                stop: stop.into(),
+            },
+            RawMaskKind::EdgeStop { edge, stop } => Self::EdgeStop {
+                edges: match edge {
+                    RawMaskEdge::X => &["right", "left"],
+                    RawMaskEdge::Y => &["top", "bottom"],
+                    RawMaskEdge::Top => &["top"],
+                    RawMaskEdge::Right => &["right"],
+                    RawMaskEdge::Bottom => &["bottom"],
+                    RawMaskEdge::Left => &["left"],
+                },
+                stop: stop.into(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1149,6 +1294,30 @@ fn utility_definition(
         RawUtilityDefinition::Composite { declarations, order } => {
             Ok(UtilityDefinition::composite(declarations, order))
         }
+        RawUtilityDefinition::Flex { order } => Ok(UtilityDefinition::flex(order)),
+        RawUtilityDefinition::LineClamp { order } => Ok(UtilityDefinition::line_clamp(order)),
+        RawUtilityDefinition::Filter { kind, backdrop, order } => Ok(UtilityDefinition::filter(
+            parse_filter_kind(&kind).ok_or_else(|| invalid("unknown filter kind"))?,
+            backdrop,
+            order,
+        )),
+        RawUtilityDefinition::DropShadow { order } => Ok(UtilityDefinition::drop_shadow(order)),
+        RawUtilityDefinition::Transform { operation, order } => Ok(UtilityDefinition::transform(
+            parse_transform_operation(&operation)
+                .ok_or_else(|| invalid("unknown transform operation"))?,
+            order,
+        )),
+        RawUtilityDefinition::Ring { offset, inset, order } => match (offset, inset) {
+            (true, true) => Err(invalid("ring cannot be both inset and offset")),
+            (_, true) => Ok(UtilityDefinition::inset_ring(order)),
+            (_, false) => Ok(UtilityDefinition::ring(offset, order)),
+        },
+        RawUtilityDefinition::Reverse { variable, order } => {
+            if !variable.strip_prefix("--").is_some_and(|name| !name.is_empty()) {
+                return Err(invalid("reverse variable must be a CSS custom property"));
+            }
+            Ok(UtilityDefinition::reverse(variable, order))
+        }
         RawUtilityDefinition::Spacing { margin, edge, order } => Ok(UtilityDefinition::Spacing {
             margin,
             edge: parse_edge(&edge).ok_or_else(|| invalid("unknown spacing edge"))?,
@@ -1174,6 +1343,38 @@ fn utility_definition(
             Ok(UtilityDefinition::JustifyContent { order })
         }
         RawUtilityDefinition::GridColumns { order } => Ok(UtilityDefinition::GridColumns { order }),
+        RawUtilityDefinition::BorderWidth { edge, order } => Ok(UtilityDefinition::BorderWidth {
+            edge: parse_edge(&edge).ok_or_else(|| invalid("unknown border-width edge"))?,
+            order,
+        }),
+        RawUtilityDefinition::RadiusEdge { edge, order } => Ok(UtilityDefinition::RadiusEdge {
+            edge: parse_edge(&edge).ok_or_else(|| invalid("unknown radius edge"))?,
+            order,
+        }),
+        RawUtilityDefinition::Space { edge, order } => Ok(UtilityDefinition::Space {
+            edge: parse_sibling_axis(&edge).ok_or_else(|| invalid("space edge must be x or y"))?,
+            order,
+        }),
+        RawUtilityDefinition::Divide { edge, order } => Ok(UtilityDefinition::Divide {
+            edge: parse_sibling_axis(&edge).ok_or_else(|| invalid("divide edge must be x or y"))?,
+            order,
+        }),
+        RawUtilityDefinition::DivideStyleColor { order } => {
+            Ok(UtilityDefinition::DivideStyleColor { order })
+        }
+        RawUtilityDefinition::SizeBoth { order } => Ok(UtilityDefinition::SizeBoth { order }),
+        RawUtilityDefinition::GridSpan { row, order } => {
+            Ok(UtilityDefinition::GridSpan { row, order })
+        }
+        RawUtilityDefinition::GridLine { row, start, order } => {
+            Ok(UtilityDefinition::GridLine { row, start, order })
+        }
+        RawUtilityDefinition::Mask { kind, order } => {
+            Ok(UtilityDefinition::mask(kind.into(), order))
+        }
+        RawUtilityDefinition::ObjectPosition { order } => {
+            Ok(UtilityDefinition::object_position(order))
+        }
         RawUtilityDefinition::Functional { property, namespace, required, negative, order } => {
             let namespace =
                 parse_namespace(&namespace).ok_or_else(|| invalid("unknown value namespace"))?;
@@ -1216,6 +1417,46 @@ fn parse_edge(value: &str) -> Option<SpacingEdge> {
         "left" => SpacingEdge::Left,
         "start" | "inline-start" | "s" => SpacingEdge::Start,
         "end" | "inline-end" | "e" => SpacingEdge::End,
+        _ => return None,
+    })
+}
+
+fn parse_sibling_axis(value: &str) -> Option<SpacingEdge> {
+    parse_edge(value).filter(|edge| matches!(edge, SpacingEdge::X | SpacingEdge::Y))
+}
+
+fn parse_filter_kind(value: &str) -> Option<FilterKind> {
+    Some(match value {
+        "blur" => FilterKind::Blur,
+        "brightness" => FilterKind::Brightness,
+        "contrast" => FilterKind::Contrast,
+        "grayscale" => FilterKind::Grayscale,
+        "hue-rotate" => FilterKind::HueRotate,
+        "invert" => FilterKind::Invert,
+        "opacity" => FilterKind::Opacity,
+        "saturate" => FilterKind::Saturate,
+        "sepia" => FilterKind::Sepia,
+        _ => return None,
+    })
+}
+
+fn parse_transform_operation(value: &str) -> Option<TransformOperation> {
+    Some(match value {
+        "translate" => TransformOperation::Translate,
+        "translate-x" => TransformOperation::TranslateX,
+        "translate-y" => TransformOperation::TranslateY,
+        "translate-z" => TransformOperation::TranslateZ,
+        "rotate" => TransformOperation::Rotate,
+        "rotate-x" => TransformOperation::RotateX,
+        "rotate-y" => TransformOperation::RotateY,
+        "rotate-z" => TransformOperation::RotateZ,
+        "scale" => TransformOperation::Scale,
+        "scale-x" => TransformOperation::ScaleX,
+        "scale-y" => TransformOperation::ScaleY,
+        "scale-z" => TransformOperation::ScaleZ,
+        "skew" => TransformOperation::Skew,
+        "skew-x" => TransformOperation::SkewX,
+        "skew-y" => TransformOperation::SkewY,
         _ => return None,
     })
 }
@@ -1334,6 +1575,123 @@ mod tests {
     use windrust_css_ir::{BrowserTarget, CssSerializationMode};
 
     use super::{parse_json, CompatibilityPreset, ConfigError};
+
+    #[test]
+    fn json_utility_kinds_match_their_rust_definitions() {
+        use windrust_utilities::{
+            FilterKind, MaskGradient, MaskKind, MaskStop, SpacingEdge, TransformOperation,
+            UtilityDefinition,
+        };
+        let examples = [
+            (r#""type":"flex""#, UtilityDefinition::flex(4)),
+            (r#""type":"lineClamp""#, UtilityDefinition::line_clamp(4)),
+            (
+                r#""type":"filter","kind":"hue-rotate","backdrop":true"#,
+                UtilityDefinition::filter(FilterKind::HueRotate, true, 4),
+            ),
+            (
+                r#""type":"filter","kind":"blur""#,
+                UtilityDefinition::filter(FilterKind::Blur, false, 4),
+            ),
+            (r#""type":"dropShadow""#, UtilityDefinition::drop_shadow(4)),
+            (
+                r#""type":"transform","operation":"scale-z""#,
+                UtilityDefinition::transform(TransformOperation::ScaleZ, 4),
+            ),
+            (r#""type":"ring""#, UtilityDefinition::ring(false, 4)),
+            (r#""type":"ring","offset":true"#, UtilityDefinition::ring(true, 4)),
+            (r#""type":"ring","inset":true"#, UtilityDefinition::inset_ring(4)),
+            (
+                r#""type":"reverse","variable":"--custom-reverse""#,
+                UtilityDefinition::reverse("--custom-reverse", 4),
+            ),
+            (
+                r#""type":"borderWidth","edge":"start""#,
+                UtilityDefinition::BorderWidth { edge: SpacingEdge::Start, order: 4 },
+            ),
+            (
+                r#""type":"radiusEdge","edge":"right""#,
+                UtilityDefinition::RadiusEdge { edge: SpacingEdge::Right, order: 4 },
+            ),
+            (
+                r#""type":"space","edge":"x""#,
+                UtilityDefinition::Space { edge: SpacingEdge::X, order: 4 },
+            ),
+            (
+                r#""type":"divide","edge":"y""#,
+                UtilityDefinition::Divide { edge: SpacingEdge::Y, order: 4 },
+            ),
+            (r#""type":"divideStyleColor""#, UtilityDefinition::DivideStyleColor { order: 4 }),
+            (r#""type":"sizeBoth""#, UtilityDefinition::SizeBoth { order: 4 }),
+            (
+                r#""type":"gridSpan","row":true"#,
+                UtilityDefinition::GridSpan { row: true, order: 4 },
+            ),
+            (
+                r#""type":"gridLine","row":false,"start":true"#,
+                UtilityDefinition::GridLine { row: false, start: true, order: 4 },
+            ),
+            (
+                r#""type":"mask","kind":{"type":"linearPosition"}"#,
+                UtilityDefinition::mask(MaskKind::LinearPosition, 4),
+            ),
+            (
+                r#""type":"mask","kind":{"type":"radialSize"}"#,
+                UtilityDefinition::mask(MaskKind::RadialSize, 4),
+            ),
+            (
+                r#""type":"mask","kind":{"type":"radialPosition"}"#,
+                UtilityDefinition::mask(MaskKind::RadialPosition, 4),
+            ),
+            (
+                r#""type":"mask","kind":{"type":"conicPosition"}"#,
+                UtilityDefinition::mask(MaskKind::ConicPosition, 4),
+            ),
+            (
+                r#""type":"mask","kind":{"type":"gradientStop","gradient":"radial","stop":"to"}"#,
+                UtilityDefinition::mask(
+                    MaskKind::GradientStop { gradient: MaskGradient::Radial, stop: MaskStop::To },
+                    4,
+                ),
+            ),
+            (
+                r#""type":"mask","kind":{"type":"edgeStop","edge":"x","stop":"from"}"#,
+                UtilityDefinition::mask(
+                    MaskKind::EdgeStop { edges: &["right", "left"], stop: MaskStop::From },
+                    4,
+                ),
+            ),
+            (r#""type":"objectPosition""#, UtilityDefinition::object_position(4)),
+        ];
+        for (shape, expected) in examples {
+            let config =
+                parse_json(&format!(r#"{{"utilities":{{"example":{{{shape},"order":4}}}}}}"#))
+                    .unwrap_or_else(|error| panic!("{shape}: {error}"));
+            let definition = config.utilities().get("example").unwrap();
+            assert_eq!(definition, &expected, "{shape}");
+            assert_eq!(definition.fingerprint(), expected.fingerprint(), "{shape}");
+        }
+    }
+
+    #[test]
+    fn json_utility_kinds_reject_unsupported_parameters() {
+        for shape in [
+            r#""type":"filter","kind":"unknown""#,
+            r#""type":"transform","operation":"unknown""#,
+            r#""type":"ring","offset":true,"inset":true"#,
+            r#""type":"reverse","variable":"display""#,
+            r#""type":"space","edge":"start""#,
+            r#""type":"divide","edge":"all""#,
+            r#""type":"mask","kind":{"type":"edgeStop","edge":"all","stop":"to"}"#,
+            r#""type":"mask","kind":{"type":"linearPosition","unexpected":true}"#,
+            r#""type":"flex","unexpected":true"#,
+        ] {
+            assert!(
+                parse_json(&format!(r#"{{"utilities":{{"bad":{{{shape},"order":4}}}}}}"#)).is_err(),
+                "{shape}"
+            );
+        }
+    }
 
     #[test]
     fn json_declarations_preserve_authored_shorthand_and_longhand_order() {

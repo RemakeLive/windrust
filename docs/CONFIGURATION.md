@@ -168,6 +168,21 @@ Structured `spacing` utilities accept `start` and `end` for the logical inline e
 (`inline-start`/`inline-end` and `s`/`e` are aliases). These are margin or padding edges, not
 directional gaps.
 
+JSON also exposes the built-in semantic utility kinds below. Every definition takes an `order`
+and uses camelCase for its `type` tag.
+
+| Types | Additional fields |
+| --- | --- |
+| `flex`, `lineClamp`, `dropShadow`, `divideStyleColor`, `sizeBoth`, `objectPosition` | None |
+| `filter` | `kind`: `blur`, `brightness`, `contrast`, `grayscale`, `hue-rotate`, `invert`, `opacity`, `saturate`, or `sepia`; optional `backdrop` (defaults to false) |
+| `transform` | `operation`: `translate`, `rotate`, or `scale` with optional `-x`/`-y`/`-z`; `skew` with optional `-x`/`-y` |
+| `ring` | Optional `offset` or `inset` (both default to false and cannot both be true) |
+| `reverse` | `variable`: the custom property to set |
+| `borderWidth`, `radiusEdge` | `edge`: a physical or logical spacing edge |
+| `space`, `divide` | `edge`: `x` or `y` |
+| `gridSpan`, `gridLine` | `row`: true for rows, false for columns; `gridLine` also takes `start` |
+| `mask` | An object `kind` with a `type`: `linearPosition`, `radialSize`, `radialPosition`, `conicPosition`, `gradientStop` (fields `gradient`: `linear`/`radial`/`conic`, `stop`: `from`/`to`), or `edgeStop` (fields `edge`: `x`/`y`/`top`/`right`/`bottom`/`left`, `stop`: `from`/`to`) |
+
 `browserTarget` accepts `modern`, `evergreen`, `safari-15`, or `legacy`. The compiler keeps the
 generated CSS deterministic and reports unsupported modern features as structured warnings. The
 target participates in configuration fingerprints so changing browser policy invalidates cached
