@@ -2275,3 +2275,48 @@ fn divide_color_and_style_apply_to_sibling_selector() {
         .expect("divide width resolves");
     assert_eq!(width.selector(), ".divide-y > :not(:last-child) ~ *");
 }
+
+#[test]
+fn registry_validation_checks_reverse_properties_and_order_alias_graph() {
+    let mut registry = UtilityRegistry::new();
+    assert!(registry.validate().is_ok());
+    registry.register("bad-reverse", UtilityDefinition::reverse("--bad;variable", 1));
+    assert!(matches!(
+        registry.validate(),
+        Err(crate::RegistryError::InvalidDefinition { name, .. }) if name == "bad-reverse"
+    ));
+
+    let mut registry = UtilityRegistry::new();
+    registry.register_order_alias("m-4", "not-a-real-utility");
+    assert!(matches!(
+        registry.validate(),
+        Err(crate::RegistryError::InvalidDefinition { name, .. }) if name == "m-4"
+    ));
+    registry.register_order_alias("m-4", "mx-4");
+    registry.register_order_alias("mx-4", "mt-4");
+    assert!(registry.validate().is_ok());
+    assert_eq!(registry.order_key_candidate("m-4"), "mt-4");
+    registry.register_order_alias("mt-4", "m-4");
+    assert!(matches!(
+        registry.validate(),
+        Err(crate::RegistryError::InvalidDefinition { message, .. }) if message.contains("cyclic")
+    ));
+}
+
+#[test]
+fn descriptor_matches_bare_defaults_and_arbitrary_box_shadows() {
+    let registry = UtilityRegistry::new();
+    for (raw, value) in
+        [("grow", "1"), ("shrink", "1"), ("mask-repeat", "repeat"), ("text-wrap", "wrap")]
+    {
+        let descriptor = registry.descriptor(raw).unwrap();
+        assert!(!descriptor.value_schema.required, "{raw}");
+        let resolved = resolve(&parse(raw).unwrap(), &Theme::default(), &registry).unwrap();
+        assert_eq!(resolved.declarations()[0].value(), value, "{raw}");
+    }
+    let shadow = registry.descriptor("shadow").unwrap();
+    assert_eq!(shadow.value_schema.arbitrary, crate::ArbitraryPolicy::Allowed);
+    assert!(
+        resolve(&parse("shadow-[0_1px_2px_red]").unwrap(), &Theme::default(), &registry).is_ok()
+    );
+}

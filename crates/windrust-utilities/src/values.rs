@@ -2310,3 +2310,12 @@ fn push_code_point_escape(selector: &mut String, character: char) {
     selector.push('\\');
     selector.push_str(&format!("{:x} ", character as u32));
 }
+
+pub(super) fn functional_bare_default(family: &str) -> Option<&'static str> {
+    match family {
+        "grow" | "shrink" => Some("1"),
+        "mask-repeat" => Some("repeat"),
+        "text-wrap" => Some("wrap"),
+        _ => None,
+    }
+}

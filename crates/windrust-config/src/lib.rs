@@ -188,12 +188,17 @@ impl ConfigFile {
     /// Returns a deterministic configuration fingerprint.
     #[must_use]
     pub fn fingerprint(&self) -> u64 {
-        let mut hash = fnv1a(0xcbf29ce484222325_u64, b"utilitycss-config-fingerprint-v2");
+        let mut hash = fnv1a(0xcbf29ce484222325_u64, b"utilitycss-config-fingerprint-v3");
         hash = fnv1a(hash, &self.theme.fingerprint().to_le_bytes());
         hash = fnv1a(hash, &self.theme_overlay.fingerprint().to_le_bytes());
         for (name, definition) in self.utilities.definitions() {
             hash = fnv1a_text(hash, name);
             hash = fnv1a(hash, &definition.fingerprint().to_le_bytes());
+        }
+        hash = fnv1a(hash, &(self.utilities.order_aliases().len() as u64).to_le_bytes());
+        for (alias, target) in self.utilities.order_aliases() {
+            hash = fnv1a_text(hash, alias);
+            hash = fnv1a_text(hash, target);
         }
         for (name, definition) in self.variants.definitions() {
             hash = fnv1a_text(hash, name);
@@ -219,7 +224,13 @@ impl ConfigFile {
             message: error.to_string(),
         })?;
         self.variants.validate().map_err(|error| ConfigError::InvalidPlugin {
-            name: "variants".to_owned(),
+            name: match &error {
+                windrust_variants::VariantRegistryError::InvalidName(name)
+                | windrust_variants::VariantRegistryError::DuplicateName(name)
+                | windrust_variants::VariantRegistryError::InvalidDefinition { name, .. } => {
+                    name.clone()
+                }
+            },
             message: error.to_string(),
         })?;
         Ok(())
@@ -399,7 +410,8 @@ pub fn parse_json(input: &str) -> Result<ConfigFile, ConfigError> {
     }
     let mut variants = VariantRegistry::default();
     for (name, definition) in raw.variants {
-        variants.register(name.clone(), variant_definition(&name, definition)?);
+        let definition = variant_definition(definition);
+        variants.register(name, definition);
     }
     let config = ConfigFile {
         preset,
@@ -1017,6 +1029,40 @@ struct RawConfig {
     variants: BTreeMap<String, RawVariantDefinition>,
 }
 
+// CSS shorthand/longhand precedence depends on the authored declaration order. Deserialize
+// directly from the JSON map stream rather than sorting by property as a BTreeMap would.
+fn ordered_declarations<'de, D>(deserializer: D) -> Result<Vec<(String, String)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Declarations;
+    impl<'de> serde::de::Visitor<'de> for Declarations {
+        type Value = Vec<(String, String)>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an object mapping CSS properties to declaration values")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut entries = Vec::new();
+            let mut names = std::collections::BTreeSet::new();
+            while let Some((property, value)) = map.next_entry::<String, String>()? {
+                if !names.insert(property.clone()) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate CSS declaration `{property}`"
+                    )));
+                }
+                entries.push((property, value));
+            }
+            Ok(entries)
+        }
+    }
+    deserializer.deserialize_map(Declarations)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 enum RawUtilityDefinition {
@@ -1026,7 +1072,8 @@ enum RawUtilityDefinition {
         order: u16,
     },
     Composite {
-        declarations: BTreeMap<String, String>,
+        #[serde(deserialize_with = "ordered_declarations")]
+        declarations: Vec<(String, String)>,
         order: u16,
     },
     Spacing {
@@ -1066,7 +1113,8 @@ enum RawUtilityDefinition {
         order: u16,
     },
     Match {
-        declarations: BTreeMap<String, String>,
+        #[serde(deserialize_with = "ordered_declarations")]
+        declarations: Vec<(String, String)>,
         namespace: String,
         required: bool,
         negative: bool,
@@ -1097,7 +1145,7 @@ fn utility_definition(
             Ok(UtilityDefinition::static_declaration(property, value, order))
         }
         RawUtilityDefinition::Composite { declarations, order } => {
-            Ok(UtilityDefinition::composite(declarations.into_iter().collect(), order))
+            Ok(UtilityDefinition::composite(declarations, order))
         }
         RawUtilityDefinition::Spacing { margin, edge, order } => Ok(UtilityDefinition::Spacing {
             margin,
@@ -1105,7 +1153,9 @@ fn utility_definition(
             order,
         }),
         RawUtilityDefinition::Gap { edge, order } => Ok(UtilityDefinition::Gap {
-            edge: parse_edge(&edge).ok_or_else(|| invalid("unknown gap edge"))?,
+            edge: parse_edge(&edge)
+                .filter(|edge| !matches!(edge, SpacingEdge::Start | SpacingEdge::End))
+                .ok_or_else(|| invalid("unknown gap edge"))?,
             order,
         }),
         RawUtilityDefinition::Size { dimension, order } => Ok(UtilityDefinition::Size {
@@ -1130,55 +1180,25 @@ fn utility_definition(
         RawUtilityDefinition::Match { declarations, namespace, required, negative, order } => {
             let namespace =
                 parse_namespace(&namespace).ok_or_else(|| invalid("unknown value namespace"))?;
-            Ok(UtilityDefinition::match_utility(
-                declarations.into_iter().collect(),
-                namespace,
-                required,
-                negative,
-                order,
-            ))
+            Ok(UtilityDefinition::match_utility(declarations, namespace, required, negative, order))
         }
     }
 }
 
-fn variant_definition(
-    name: &str,
-    definition: RawVariantDefinition,
-) -> Result<VariantDefinition, ConfigError> {
-    let invalid = |message: &str| ConfigError::InvalidPlugin {
-        name: name.to_owned(),
-        message: message.to_owned(),
-    };
+fn variant_definition(definition: RawVariantDefinition) -> VariantDefinition {
     match definition {
-        RawVariantDefinition::Pseudo { suffix, order } => {
-            if !suffix.starts_with(':') {
-                return Err(invalid("pseudo suffix must start with `:`"));
-            }
-            Ok(VariantDefinition::pseudo(suffix, order))
-        }
+        RawVariantDefinition::Pseudo { suffix, order } => VariantDefinition::pseudo(suffix, order),
         RawVariantDefinition::Media { name, prelude, order } => {
-            if name.is_empty() || prelude.is_empty() {
-                return Err(invalid("media name and prelude must not be empty"));
-            }
-            Ok(VariantDefinition::media(name, prelude, order))
+            VariantDefinition::media(name, prelude, order)
         }
         RawVariantDefinition::Ancestor { prefix, order } => {
-            if prefix.is_empty() {
-                return Err(invalid("ancestor prefix must not be empty"));
-            }
-            Ok(VariantDefinition::ancestor(prefix, order))
+            VariantDefinition::ancestor(prefix, order)
         }
         RawVariantDefinition::Selector { pattern, order } => {
-            if pattern.is_empty() {
-                return Err(invalid("selector pattern must not be empty"));
-            }
-            Ok(VariantDefinition::selector(pattern, order))
+            VariantDefinition::selector(pattern, order)
         }
         RawVariantDefinition::AtRule { name, prelude, order } => {
-            if name.is_empty() || prelude.is_empty() {
-                return Err(invalid("at-rule name and prelude must not be empty"));
-            }
-            Ok(VariantDefinition::at_rule(name, prelude, order))
+            VariantDefinition::at_rule(name, prelude, order)
         }
     }
 }
@@ -1192,6 +1212,8 @@ fn parse_edge(value: &str) -> Option<SpacingEdge> {
         "right" => SpacingEdge::Right,
         "bottom" => SpacingEdge::Bottom,
         "left" => SpacingEdge::Left,
+        "start" | "inline-start" | "s" => SpacingEdge::Start,
+        "end" | "inline-end" | "e" => SpacingEdge::End,
         _ => return None,
     })
 }
@@ -1310,6 +1332,87 @@ mod tests {
     use windrust_css_ir::{BrowserTarget, CssSerializationMode};
 
     use super::{parse_json, CompatibilityPreset, ConfigError};
+
+    #[test]
+    fn json_declarations_preserve_authored_shorthand_and_longhand_order() {
+        use windrust_utilities::UtilityDefinition;
+        let config = parse_json(r#"{"utilities":{
+            "space-left":{"type":"composite","declarations":{"margin-left":"1rem","margin":"0"},"order":4},
+            "space-match":{"type":"match","declarations":{"margin-left":"{{value}}","margin":"0"},
+                "namespace":"length","required":true,"negative":false,"order":5}
+        }}"#).unwrap();
+        for name in ["space-left", "space-match"] {
+            let utility = config.utilities().get(name).unwrap();
+            let declarations = match utility {
+                UtilityDefinition::Composite { declarations, .. }
+                | UtilityDefinition::Match { declarations, .. } => declarations,
+                _ => unreachable!("unexpected utility definition"),
+            };
+            assert_eq!(declarations[0].0, "margin-left");
+            assert_eq!(declarations[1].0, "margin");
+        }
+        assert!(parse_json(
+            r#"{"utilities":{"dup":{"type":"composite","declarations":{
+            "margin":"1px","margin":"2px"
+        },"order":4}}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn json_plugins_support_logical_spacing_edges() {
+        let config = parse_json(
+            r#"{"utilities":{
+            "sidebar-pad":{"type":"spacing","margin":false,"edge":"start","order":4},
+            "toolbar-margin":{"type":"spacing","margin":true,"edge":"inline-end","order":5}
+        }}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.utilities().descriptor("sidebar-pad").unwrap().emitted_properties[0].as_str(),
+            "padding-inline-start"
+        );
+        assert_eq!(
+            config.utilities().descriptor("toolbar-margin").unwrap().emitted_properties[0].as_str(),
+            "margin-inline-end"
+        );
+        assert!(
+            parse_json(r#"{"utilities":{"bad":{"type":"gap","edge":"start","order":4}}}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn json_and_native_variant_boundaries_agree() {
+        for variant in [
+            r#""type":"pseudo","suffix":":""#,
+            r#""type":"ancestor","prefix":" ""#,
+            r#""type":"selector","pattern":" ""#,
+            r#""type":"media","name":"media","prelude":" ""#,
+            r#""type":"at-rule","name":"supports","prelude":"""#,
+        ] {
+            assert!(
+                parse_json(&format!(r#"{{"variants":{{"bad":{{{variant},"order":4}}}}}}"#))
+                    .is_err(),
+                "{variant}"
+            );
+        }
+        assert!(parse_json(r#"{"variants":{"startup":{"type":"at-rule","name":"starting-style","prelude":"","order":4}}}"#).is_ok());
+    }
+
+    #[test]
+    fn config_fingerprint_hashes_order_aliases_deterministically() {
+        let base = super::ConfigFile::default();
+        let mut first = base.clone();
+        first.utilities.register_order_alias("p-4", "m-4");
+        first.utilities.register_order_alias("p-2", "m-2");
+        let mut reordered = base.clone();
+        reordered.utilities.register_order_alias("p-2", "m-2");
+        reordered.utilities.register_order_alias("p-4", "m-4");
+        assert_ne!(base.fingerprint(), first.fingerprint());
+        assert_eq!(first.fingerprint(), reordered.fingerprint());
+        reordered.utilities.register_order_alias("p-4", "m-5");
+        assert_ne!(first.fingerprint(), reordered.fingerprint());
+    }
 
     #[test]
     fn string_parsers_enforce_file_size_limit() {

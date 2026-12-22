@@ -395,21 +395,34 @@ impl VariantRegistry {
             }
             let invalid = match definition {
                 VariantDefinition::Pseudo { suffix, .. } => {
-                    if !suffix.starts_with(':') {
-                        Some("pseudo variants must start with `:`".to_owned())
+                    if !suffix.starts_with(':') || suffix.trim_start_matches(':').trim().is_empty()
+                    {
+                        Some("pseudo variants require a name after `:`".to_owned())
                     } else {
                         safe_selector(suffix, name).err().map(|error| error.to_string())
                     }
                 }
                 VariantDefinition::Media { name: at_name, prelude, .. }
                 | VariantDefinition::AtRule { name: at_name, prelude, .. } => {
-                    safe_at_rule_name(at_name).err().map(|error| error.to_string()).or_else(|| {
-                        safe_selector(prelude, name).err().map(|error| error.to_string())
-                    })
+                    let starting_style = matches!(definition, VariantDefinition::AtRule { .. })
+                        && at_name.eq_ignore_ascii_case("starting-style");
+                    if prelude.trim().is_empty() && !starting_style {
+                        Some("at-rule prelude must not be empty".to_owned())
+                    } else if starting_style && !prelude.trim().is_empty() {
+                        Some("`starting-style` does not accept a prelude".to_owned())
+                    } else {
+                        safe_at_rule_name(at_name).err().map(|error| error.to_string()).or_else(
+                            || safe_selector(prelude, name).err().map(|error| error.to_string()),
+                        )
+                    }
                 }
                 VariantDefinition::Ancestor { prefix, .. }
                 | VariantDefinition::Selector { pattern: prefix, .. } => {
-                    safe_selector(prefix, name).err().map(|error| error.to_string())
+                    if prefix.trim().is_empty() {
+                        Some("selector must not be empty".to_owned())
+                    } else {
+                        safe_selector(prefix, name).err().map(|error| error.to_string())
+                    }
                 }
             };
             if let Some(message) = invalid {
@@ -2025,6 +2038,24 @@ mod tests {
         let error = apply(&candidate, base_rule(), &Theme::default(), &registry)
             .expect_err("at-rule names must be valid identifiers");
         assert_eq!(error.kind(), VariantErrorKind::UnsafeSelector);
+    }
+
+    #[test]
+    fn validates_nonempty_variant_shapes_with_starting_style_exception() {
+        for definition in [
+            VariantDefinition::pseudo(":", 7),
+            VariantDefinition::pseudo("::", 7),
+            VariantDefinition::ancestor(" ", 7),
+            VariantDefinition::selector("", 7),
+            VariantDefinition::media("media", " ", 7),
+            VariantDefinition::at_rule("supports", "", 7),
+            VariantDefinition::at_rule("starting-style", "test", 7),
+        ] {
+            let mut registry = VariantRegistry::new();
+            registry.register("invalid-shape", definition);
+            assert!(registry.validate().is_err());
+        }
+        VariantRegistry::new().validate().expect("built-in starting-style has no prelude");
     }
 
     #[test]

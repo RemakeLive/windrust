@@ -1,6 +1,6 @@
 //! Built-in utility registration, descriptor synthesis and validation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
@@ -11,7 +11,7 @@ use super::definitions::{
     ValueNamespace, ValueSchema,
 };
 use super::values::{
-    contain_composition, css_dependencies, gradient_context_declarations,
+    contain_composition, css_dependencies, functional_bare_default, gradient_context_declarations,
     namespace_has_theme_defaults, ring_composition, safe_property, transform_composition,
 };
 
@@ -1135,7 +1135,18 @@ impl UtilityRegistry {
     /// Returns the candidate whose ordering key this candidate should share.
     #[must_use]
     pub fn order_key_candidate<'a>(&'a self, candidate: &'a str) -> &'a str {
-        self.order_aliases.get(candidate).map_or(candidate, String::as_str)
+        let mut key = candidate;
+        // Registries may be used without prior validation; bound traversal if aliases cycle.
+        for _ in 0..self.order_aliases.len() {
+            let Some(next) = self.order_aliases.get(key) else { break };
+            key = next;
+        }
+        key
+    }
+
+    /// Returns the configured cascade alias pairs in deterministic alias order.
+    pub fn order_aliases(&self) -> impl ExactSizeIterator<Item = (&str, &str)> {
+        self.order_aliases.iter().map(|(alias, target)| (alias.as_str(), target.as_str()))
     }
 
     /// Returns every registered definition in deterministic name order.
@@ -1175,7 +1186,10 @@ impl UtilityRegistry {
                         validate_declaration(name, property, value)?;
                     }
                 }
-                UtilityDefinition::Functional { property, .. } if !safe_property(property) => {
+                UtilityDefinition::Functional { property, .. }
+                | UtilityDefinition::Reverse { variable: property, .. }
+                    if !safe_property(property) =>
+                {
                     return Err(RegistryError::InvalidDefinition {
                         name: name.clone(),
                         message: format!("invalid CSS property `{property}`"),
@@ -1210,6 +1224,31 @@ impl UtilityRegistry {
                     }
                 }
                 _ => {}
+            }
+        }
+        for (alias, _) in self.order_aliases() {
+            let mut seen = BTreeSet::new();
+            let mut target = alias;
+            while let Some(next) = self.order_aliases.get(target) {
+                if !seen.insert(target) {
+                    return Err(RegistryError::InvalidDefinition {
+                        name: alias.to_owned(),
+                        message: "cyclic utility order alias".to_owned(),
+                    });
+                }
+                target = next;
+            }
+            if !self.contains(target)
+                && !windrust_syntax::parse(target).is_ok_and(|candidate| {
+                    candidate.variants().is_empty()
+                        && !candidate.is_important()
+                        && self.contains(candidate.utility().family())
+                })
+            {
+                return Err(RegistryError::InvalidDefinition {
+                    name: alias.to_owned(),
+                    message: format!("unknown utility order alias target `{target}`"),
+                });
             }
         }
         Ok(())
@@ -1274,10 +1313,15 @@ fn descriptor_for(name: &str, definition: &UtilityDefinition) -> UtilityDescript
             UtilityDefinition::Static { property, .. } => {
                 let namespace =
                     static_theme_namespace(name, property).unwrap_or(ValueNamespace::Keyword);
+                let arbitrary = if property == "box-shadow" {
+                    ArbitraryPolicy::Allowed
+                } else {
+                    ArbitraryPolicy::Unsupported
+                };
                 (
-                    ValueSchema::new(namespace, false, ArbitraryPolicy::Unsupported),
+                    ValueSchema::new(namespace, false, arbitrary),
                     NegativePolicy::Unsupported,
-                    ArbitraryPolicy::Unsupported,
+                    arbitrary,
                     vec![CssProperty::new(property)],
                     category_for(name),
                     format!("Sets {property}"),
@@ -1575,7 +1619,9 @@ fn descriptor_for(name: &str, definition: &UtilityDefinition) -> UtilityDescript
             UtilityDefinition::Functional { property, namespace, required, negative, .. } => (
                 ValueSchema::new(
                     namespace.clone(),
-                    *required || !namespace_has_theme_defaults(namespace),
+                    *required
+                        || (!namespace_has_theme_defaults(namespace)
+                            && functional_bare_default(name).is_none()),
                     ArbitraryPolicy::Allowed,
                 ),
                 if *negative { NegativePolicy::Allowed } else { NegativePolicy::Unsupported },

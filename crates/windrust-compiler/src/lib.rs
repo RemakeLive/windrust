@@ -130,20 +130,6 @@ impl AdapterSourceBudget {
         }
         match candidates {
             Some(candidates) => compiler.update_source_with_candidates(source, candidates),
-            None if old.is_some()
-                && compiler
-                    .sources
-                    .get(&id)
-                    .is_some_and(|previous| previous.content() == source.content()) =>
-            {
-                let tokens = scan_checked(source.content())
-                    .map_err(source_size_error)
-                    .map_err(AdapterUpdateError::Compiler)?
-                    .into_iter()
-                    .map(|token| CandidateInput::new(token.raw(), token.span()))
-                    .collect::<Vec<_>>();
-                compiler.update_source_with_candidates(source, tokens)
-            }
             None => compiler.update_source(source),
         }
         .map_err(AdapterUpdateError::Compiler)?;
@@ -604,11 +590,19 @@ impl CompilerConfig {
     #[must_use]
     pub fn fingerprint(&self) -> u64 {
         let mut hash =
-            stable_hash_with_seed(0xcbf29ce484222325_u64, b"utilitycss-compiler-fingerprint-v2");
+            stable_hash_with_seed(0xcbf29ce484222325_u64, b"utilitycss-compiler-fingerprint-v3");
         hash = stable_hash_with_seed(hash, &self.theme.fingerprint().to_le_bytes());
         for (name, definition) in self.utilities.definitions() {
             hash = stable_hash_text(hash, name);
             hash = stable_hash_with_seed(hash, &definition.fingerprint().to_le_bytes());
+        }
+        hash = stable_hash_with_seed(
+            hash,
+            &(self.utilities.order_aliases().len() as u64).to_le_bytes(),
+        );
+        for (alias, target) in self.utilities.order_aliases() {
+            hash = stable_hash_text(hash, alias);
+            hash = stable_hash_text(hash, target);
         }
         for (name, definition) in self.variants.definitions() {
             hash = stable_hash_text(hash, name);
@@ -947,6 +941,7 @@ pub struct Compiler {
     sources: BTreeMap<SourceId, SourceInput>,
     source_candidates: BTreeMap<SourceId, BTreeMap<String, Vec<Span>>>,
     source_origins: BTreeMap<SourceId, Vec<CandidateOrigin>>,
+    scanner_sources: BTreeSet<SourceId>,
     candidate_sources: BTreeMap<String, BTreeSet<SourceId>>,
     candidate_cache: BTreeMap<String, CandidateCacheEntry>,
     pending_stats: CompileStats,
@@ -961,13 +956,18 @@ impl Compiler {
             sources: BTreeMap::new(),
             source_candidates: BTreeMap::new(),
             source_origins: BTreeMap::new(),
+            scanner_sources: BTreeSet::new(),
             candidate_sources: BTreeMap::new(),
             candidate_cache: BTreeMap::new(),
             pending_stats: CompileStats::default(),
         }
     }
 
-    /// Inserts or replaces source content by stable source identity.
+    /// Inserts or replaces source content by stable source identity using automatic scanning.
+    ///
+    /// Identical scanner-derived updates retain their indexed candidates and provenance without
+    /// rescanning. Calling this after a host-supplied update replaces that selection, even when
+    /// the source text has not changed.
     pub fn update_source(&mut self, source: SourceInput) -> Result<(), CompilerError> {
         if source.id().as_str().is_empty() {
             return Err(CompilerError::EmptySourceId);
@@ -975,7 +975,7 @@ impl Compiler {
         validate_source_len(source.content().len()).map_err(source_size_error)?;
         let source_id = source.id().clone();
         if let Some(previous) = self.sources.get(&source_id) {
-            if previous.content() == source.content() {
+            if self.scanner_sources.contains(&source_id) && previous.content() == source.content() {
                 self.sources.insert(source_id, source);
                 return Ok(());
             }
@@ -986,7 +986,9 @@ impl Compiler {
             .into_iter()
             .map(|token| CandidateInput::new(token.raw(), token.span()))
             .collect::<Vec<_>>();
-        self.update_source_with_candidates(source, tokens)
+        self.update_source_with_candidates(source, tokens)?;
+        self.scanner_sources.insert(source_id);
+        Ok(())
     }
 
     /// Inserts or replaces source content using candidates supplied by a host-language extractor.
@@ -1020,8 +1022,7 @@ impl Compiler {
                 extraction_mode: candidate.mode,
             });
         }
-        let previous_candidates =
-            self.source_candidates.get(&source_id).cloned().unwrap_or_default();
+        let previous_candidates = self.source_candidates.remove(&source_id).unwrap_or_default();
         for raw in previous_candidates.keys() {
             if !new_candidates.contains_key(raw) {
                 self.remove_candidate_reference(raw, &source_id);
@@ -1034,6 +1035,7 @@ impl Compiler {
         }
         self.source_candidates.insert(source_id.clone(), new_candidates);
         self.source_origins.insert(source_id.clone(), origins);
+        self.scanner_sources.remove(&source_id);
         self.pending_stats.sources_scanned += 1;
         self.pending_stats.bytes_scanned += source.content().len();
         self.pending_stats.candidates_found += candidates_found;
@@ -1043,6 +1045,7 @@ impl Compiler {
 
     /// Removes a source and returns whether it was present.
     pub fn remove_source(&mut self, id: &SourceId) -> bool {
+        self.scanner_sources.remove(id);
         let Some(previous_candidates) = self.source_candidates.remove(id) else {
             self.source_origins.remove(id);
             return self.sources.remove(id).is_some();
@@ -1065,6 +1068,7 @@ impl Compiler {
         self.sources.clear();
         self.source_candidates.clear();
         self.source_origins.clear();
+        self.scanner_sources.clear();
         self.candidate_sources.clear();
         self.candidate_cache.clear();
         self.pending_stats = CompileStats::default();
@@ -3178,6 +3182,45 @@ mod tests {
     }
 
     #[test]
+    fn compiler_fingerprint_includes_order_alias_targets() {
+        let mut utilities = windrust_utilities::UtilityRegistry::new();
+        utilities.register_order_alias("p-4", "m-4");
+        let first = CompilerConfig::new().with_utility_registry(utilities.clone()).fingerprint();
+        utilities.register_order_alias("p-4", "m-5");
+        let second = CompilerConfig::new().with_utility_registry(utilities).fingerprint();
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn unchanged_text_updates_only_rescan_when_switching_from_explicit_candidates() {
+        use windrust_scanner::ExtractionMode;
+
+        let mut compiler = Compiler::new(CompilerConfig::new());
+        let id = SourceId::new("fixture");
+        let source = SourceInput::new(id.clone(), "p-4 flex");
+        compiler.update_source(source.clone()).unwrap();
+        let original = compiler.candidate_origins(&id).to_vec();
+        assert_eq!(original.len(), 2);
+        assert!(original.iter().all(|origin| origin.extraction_mode == ExtractionMode::Text));
+        compiler.build();
+        compiler.update_source(source.clone()).unwrap();
+        assert_eq!(compiler.candidate_origins(&id), original);
+        assert_eq!(compiler.build().stats().sources_scanned(), 0);
+        compiler
+            .update_source_with_candidates(
+                source.clone(),
+                [CandidateInput::new("p-4", Span::new(0, 3).unwrap())
+                    .with_extraction_mode(ExtractionMode::Ast)],
+            )
+            .unwrap();
+        assert_eq!(compiler.candidate_origins(&id)[0].extraction_mode, ExtractionMode::Ast);
+        assert!(!compiler.build().css().contains(".flex{"));
+        compiler.update_source(source).unwrap();
+        assert_eq!(compiler.candidate_origins(&id), original);
+        assert!(compiler.build().css().contains(".flex{"));
+    }
+
+    #[test]
     fn adapter_budget_automatic_update_replaces_explicit_selection_for_same_content() {
         let mut budget = super::AdapterSourceBudget::default();
         let mut compiler = Compiler::default();
@@ -3187,7 +3230,8 @@ mod tests {
             .update(
                 &mut compiler,
                 source.clone(),
-                Some(vec![CandidateInput::new("p-4", Span::new(0, 3).unwrap())]),
+                Some(vec![CandidateInput::new("p-4", Span::new(0, 3).unwrap())
+                    .with_extraction_mode(windrust_scanner::ExtractionMode::Ast)]),
             )
             .unwrap();
         let explicit_bytes = budget.bytes;
@@ -3195,7 +3239,20 @@ mod tests {
         assert!(css.contains(".p-4{"));
         assert!(!css.contains(".flex{"));
 
+        assert_eq!(
+            compiler.candidate_origins(&id)[0].extraction_mode,
+            windrust_scanner::ExtractionMode::Ast
+        );
+        budget.update(&mut compiler, source.clone(), None).unwrap();
+        let origins = compiler.candidate_origins(&id).to_vec();
+        assert_eq!(origins.len(), 2);
+        assert!(origins
+            .iter()
+            .all(|origin| origin.extraction_mode == windrust_scanner::ExtractionMode::Text));
+        compiler.build();
         budget.update(&mut compiler, source, None).unwrap();
+        assert_eq!(compiler.candidate_origins(&id), origins);
+        assert_eq!(compiler.build().stats().sources_scanned(), 0);
         assert!(budget.bytes < explicit_bytes);
         assert_eq!(budget.bytes, id.as_str().len() + "p-4 flex".len());
         let css = compiler.build().css().to_owned();
