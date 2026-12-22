@@ -772,17 +772,18 @@ struct CalcParser<'a> {
     depth: usize,
     input: &'a [u8],
     position: usize,
+    length_units: u8,
 }
 
 impl<'a> CalcParser<'a> {
     fn new(input: &'a str) -> Self {
-        Self { input: input.as_bytes(), position: 0, depth: 0 }
+        Self { input: input.as_bytes(), position: 0, depth: 0, length_units: 0 }
     }
 
-    fn parse(mut self) -> Option<CalcValue> {
+    fn parse(mut self) -> Option<(CalcValue, u8)> {
         let value = self.expression()?;
         self.whitespace();
-        (self.position == self.input.len()).then_some(value)
+        (self.position == self.input.len()).then_some((value, self.length_units))
     }
 
     fn whitespace(&mut self) {
@@ -899,8 +900,13 @@ impl<'a> CalcParser<'a> {
             return Some(CalcValue::number(magnitude));
         }
         if unit.eq_ignore_ascii_case("px") {
+            self.length_units |= 0b001;
             Some(CalcValue::length(magnitude))
-        } else if unit.eq_ignore_ascii_case("rem") || unit.eq_ignore_ascii_case("em") {
+        } else if unit.eq_ignore_ascii_case("rem") {
+            self.length_units |= 0b010;
+            Some(CalcValue::length(magnitude * 16.0))
+        } else if unit.eq_ignore_ascii_case("em") {
+            self.length_units |= 0b100;
             Some(CalcValue::length(magnitude * 16.0))
         } else {
             None
@@ -908,13 +914,16 @@ impl<'a> CalcParser<'a> {
     }
 }
 
-fn parse_calc_length(value: &str) -> Option<f32> {
+fn parse_calc_length(value: &str) -> Option<(f32, bool)> {
     if !value.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc(")) {
         return None;
     }
     let inner = value.get(5..)?.strip_suffix(')')?;
-    let parsed = CalcParser::new(inner).parse()?;
-    (parsed.length_dimension == 1 && parsed.magnitude.is_finite()).then_some(parsed.magnitude)
+    let (parsed, length_units) = CalcParser::new(inner).parse()?;
+    // The 16px scaling is suitable for ordering, not for rejecting an
+    // expression whose sign can change as browser font sizes vary.
+    (parsed.length_dimension == 1 && parsed.magnitude.is_finite())
+        .then_some((parsed.magnitude, length_units.count_ones() == 1))
 }
 
 /// Parses a breakpoint value into min-width pixels.
@@ -927,7 +936,7 @@ fn parse_calc_length(value: &str) -> Option<f32> {
 pub fn breakpoint_width_px(value: &str) -> Option<f32> {
     let trimmed = value.trim();
     if trimmed.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc(")) {
-        return parse_calc_length(trimmed).filter(|width| *width >= 0.0);
+        return parse_calc_length(trimmed).map(|(width, _)| width).filter(|width| *width >= 0.0);
     }
     let (magnitude, unit) = split_length(trimmed)?;
     let scale = if unit.eq_ignore_ascii_case("px") || unit.is_empty() {
@@ -952,7 +961,7 @@ pub fn is_negative_width(value: &str) -> bool {
     if value.starts_with('-') {
         return split_length(value).is_some_and(|(magnitude, _)| magnitude < 0.0);
     }
-    parse_calc_length(value).is_some_and(|width| width < 0.0)
+    parse_calc_length(value).is_some_and(|(width, single_unit)| single_unit && width < 0.0)
 }
 
 fn number_end(input: &[u8], start: usize) -> usize {
@@ -1124,7 +1133,9 @@ mod tests {
             assert_eq!(error.namespace(), "breakpoint");
             assert_eq!(error.key(), "reversed");
         }
-        for valid in ["0px", "-0px", "+2px", "calc(-1px + 2px)", "var(--width)", "80vw"] {
+        for valid in
+            ["0px", "-0px", "+2px", "calc(-1px + 2px)", "calc(1rem - 17px)", "var(--width)", "80vw"]
+        {
             assert!(!super::is_negative_width(valid), "{valid}");
             Theme::builder().breakpoint("usable", valid).build().validate().unwrap();
         }
