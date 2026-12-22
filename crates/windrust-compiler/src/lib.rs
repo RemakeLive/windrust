@@ -797,6 +797,12 @@ impl CandidateInput {
         self.span
     }
 
+    /// Returns whether this raw source slice comes from an encoded HTML attribute.
+    #[must_use]
+    pub const fn needs_html_attribute_decoding(&self) -> bool {
+        self.html_attribute
+    }
+
     /// Returns the extraction mode attached to this candidate.
     #[must_use]
     pub const fn extraction_mode(&self) -> ExtractionMode {

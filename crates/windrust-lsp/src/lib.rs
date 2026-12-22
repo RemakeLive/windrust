@@ -1158,8 +1158,33 @@ fn hover_candidate(
             .map(|candidate| (candidate.raw().to_owned(), None));
     }
     if let Some(class_list) = analysed_class_list(uri, source, position, analysis) {
-        return word_in_analysis(source, offset as usize, analysis)
-            .map(|word| (word, Some(class_list)));
+        let word = word_in_analysis(source, offset as usize, analysis)?;
+        if matches!(file_kind(uri.path()), FileKind::Framework(_)) && class_list.contains('&') {
+            // The original attribute may encode a class or a separator. Use
+            // the compiler's exact candidate span instead of the raw word
+            // when extraction confirms this really is an HTML attribute.
+            let region = analysis.markup(source, offset as usize)?;
+            if let Some(candidates) =
+                analysis.candidates(uri, source).as_ref().ok().filter(|candidates| {
+                    candidates.iter().any(|candidate| {
+                        candidate.needs_html_attribute_decoding()
+                            && region.content.contains(&(candidate.span().start() as usize))
+                    })
+                })
+            {
+                let candidate =
+                    candidates.iter().find(|candidate| candidate.span().contains(offset))?;
+                let decoded = windrust_scanner::decode_html_attribute(candidate.raw());
+                let decoded_list = windrust_scanner::decode_html_attribute(&class_list);
+                let word = if candidate.needs_html_attribute_decoding() {
+                    decoded.text()
+                } else {
+                    candidate.raw()
+                };
+                return Some((word.to_owned(), Some(decoded_list.text().to_owned())));
+            }
+        }
+        return Some((word, Some(class_list)));
     }
     // Template extractors also expose candidate spans for embedded script helpers,
     // class directives, and expression forms the interactive preview does not support.
@@ -1655,6 +1680,42 @@ mod tests {
             })
             .await;
         assert!(backend.hover(hover(broken, "p-8")).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn hover_decodes_class_references_only_in_static_html_attributes() {
+        let (service, socket) = LspService::new(Backend::new);
+        drop(socket);
+        let backend = service.inner();
+        let uri = Url::parse("untitled:attribute.html").unwrap();
+        let source = r#"<div title="p&#45;8" class="p&#45;4&#32;flex">p&#45;4</div>"#;
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "html".into(), 1, source.into()),
+            })
+            .await;
+        let hover = |offset: usize| HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: position_at(source, offset as u32),
+            },
+            work_done_progress_params: Default::default(),
+        };
+        let encoded_class = source.find("p&#45;4").unwrap();
+        let result = backend.hover(hover(encoded_class + 3)).await.unwrap().unwrap();
+        let output = format!("{:?}", result.contents);
+        assert!(output.contains(".p-4{padding:1rem;}"), "{output}");
+        assert!(output.contains(".flex{display:flex;}"), "{output}");
+        let neighbor =
+            backend.hover(hover(source.find("flex").unwrap() + 1)).await.unwrap().unwrap();
+        let output = format!("{:?}", neighbor.contents);
+        assert!(output.contains(".flex{display:flex;}"), "{output}");
+        assert!(backend.hover(hover(source.find("p&#45;8").unwrap() + 3)).await.unwrap().is_none());
+        assert!(backend
+            .hover(hover(source.rfind("p&#45;4").unwrap() + 3))
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[test]
