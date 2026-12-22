@@ -275,8 +275,6 @@ impl Theme {
                     "has a blank value"
                 } else if !windrust_css_ir::is_safe_css_fragment(value) {
                     "contains an unsafe CSS fragment"
-                } else if namespace == "breakpoint" && is_negative_width(value) {
-                    "must not have a negative width"
                 } else {
                     continue;
                 };
@@ -772,18 +770,17 @@ struct CalcParser<'a> {
     depth: usize,
     input: &'a [u8],
     position: usize,
-    length_units: u8,
 }
 
 impl<'a> CalcParser<'a> {
     fn new(input: &'a str) -> Self {
-        Self { input: input.as_bytes(), position: 0, depth: 0, length_units: 0 }
+        Self { input: input.as_bytes(), position: 0, depth: 0 }
     }
 
-    fn parse(mut self) -> Option<(CalcValue, u8)> {
+    fn parse(mut self) -> Option<CalcValue> {
         let value = self.expression()?;
         self.whitespace();
-        (self.position == self.input.len()).then_some((value, self.length_units))
+        (self.position == self.input.len()).then_some(value)
     }
 
     fn whitespace(&mut self) {
@@ -900,13 +897,8 @@ impl<'a> CalcParser<'a> {
             return Some(CalcValue::number(magnitude));
         }
         if unit.eq_ignore_ascii_case("px") {
-            self.length_units |= 0b001;
             Some(CalcValue::length(magnitude))
-        } else if unit.eq_ignore_ascii_case("rem") {
-            self.length_units |= 0b010;
-            Some(CalcValue::length(magnitude * 16.0))
-        } else if unit.eq_ignore_ascii_case("em") {
-            self.length_units |= 0b100;
+        } else if unit.eq_ignore_ascii_case("rem") || unit.eq_ignore_ascii_case("em") {
             Some(CalcValue::length(magnitude * 16.0))
         } else {
             None
@@ -914,29 +906,26 @@ impl<'a> CalcParser<'a> {
     }
 }
 
-fn parse_calc_length(value: &str) -> Option<(f32, bool)> {
+fn parse_calc_length(value: &str) -> Option<f32> {
     if !value.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc(")) {
         return None;
     }
     let inner = value.get(5..)?.strip_suffix(')')?;
-    let (parsed, length_units) = CalcParser::new(inner).parse()?;
-    // The 16px scaling is suitable for ordering, not for rejecting an
-    // expression whose sign can change as browser font sizes vary.
-    (parsed.length_dimension == 1 && parsed.magnitude.is_finite())
-        .then_some((parsed.magnitude, length_units.count_ones() == 1))
+    let parsed = CalcParser::new(inner).parse()?;
+    (parsed.length_dimension == 1 && parsed.magnitude.is_finite()).then_some(parsed.magnitude)
 }
 
 /// Parses a breakpoint value into min-width pixels.
 ///
 /// `px` values are used directly, `rem`/`em` scale by the conventional 16px
 /// root, unitless numbers are read as pixels, and statically evaluable `calc()`
-/// length expressions are reduced. Negative or unevaluable widths return
-/// `None` so the breakpoint sorts deterministically after parseable values.
+/// length expressions are reduced. Anything else returns `None` so the
+/// breakpoint sorts deterministically after all parseable values.
 #[must_use]
 pub fn breakpoint_width_px(value: &str) -> Option<f32> {
     let trimmed = value.trim();
     if trimmed.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc(")) {
-        return parse_calc_length(trimmed).map(|(width, _)| width).filter(|width| *width >= 0.0);
+        return parse_calc_length(trimmed);
     }
     let (magnitude, unit) = split_length(trimmed)?;
     let scale = if unit.eq_ignore_ascii_case("px") || unit.is_empty() {
@@ -947,21 +936,7 @@ pub fn breakpoint_width_px(value: &str) -> Option<f32> {
         return None;
     };
     let width = magnitude * scale;
-    (width.is_finite() && width >= 0.0).then_some(width)
-}
-
-/// Returns whether a CSS width has a statically negative magnitude.
-///
-/// Literal magnitudes are checked independently of the unit, including units
-/// whose pixel widths cannot be resolved without a browser. Supported `calc()`
-/// expressions are checked only when evaluable, so dynamic widths still work.
-#[must_use]
-pub fn is_negative_width(value: &str) -> bool {
-    let value = value.trim();
-    if value.starts_with('-') {
-        return split_length(value).is_some_and(|(magnitude, _)| magnitude < 0.0);
-    }
-    parse_calc_length(value).is_some_and(|(width, single_unit)| single_unit && width < 0.0)
+    width.is_finite().then_some(width)
 }
 
 fn number_end(input: &[u8], start: usize) -> usize {
@@ -1120,25 +1095,6 @@ mod tests {
         let second = Theme::builder().color("brand-500", "#123456").build().fingerprint();
 
         assert_ne!(first, second);
-    }
-
-    #[test]
-    fn negative_breakpoints_fail_validation_and_do_not_participate_in_pixel_ordering() {
-        for invalid in ["-10px", "-1rem", "-.5vw", "calc(1px - 2px)"] {
-            assert!(super::is_negative_width(invalid), "{invalid}");
-            assert_eq!(super::breakpoint_width_px(invalid), None, "{invalid}");
-            let theme = Theme::builder().breakpoint("reversed", invalid).build();
-            assert_eq!(theme.resolved_breakpoint_width("reversed"), None, "{invalid}");
-            let error = theme.validate().expect_err("negative breakpoint must not validate");
-            assert_eq!(error.namespace(), "breakpoint");
-            assert_eq!(error.key(), "reversed");
-        }
-        for valid in
-            ["0px", "-0px", "+2px", "calc(-1px + 2px)", "calc(1rem - 17px)", "var(--width)", "80vw"]
-        {
-            assert!(!super::is_negative_width(valid), "{valid}");
-            Theme::builder().breakpoint("usable", valid).build().validate().unwrap();
-        }
     }
 
     #[test]
