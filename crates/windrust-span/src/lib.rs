@@ -167,8 +167,26 @@ mod tests {
     #[test]
     fn source_lengths_are_checked_before_span_conversion() {
         assert!(validate_source_len(MAX_SOURCE_BYTES).is_ok());
-        let error = validate_source_len(MAX_SOURCE_BYTES.saturating_add(1))
-            .expect_err("oversized source is not representable");
-        assert_eq!(error.length(), MAX_SOURCE_BYTES.saturating_add(1));
+        if let Some(oversize) = MAX_SOURCE_BYTES.checked_add(1) {
+            let error =
+                validate_source_len(oversize).expect_err("oversized source is not representable");
+            assert_eq!(error.length(), oversize);
+        }
+    }
+
+    #[test]
+    fn span_boundaries_are_half_open_at_zero_and_maximum() {
+        let full = Span::new(0, u32::MAX).unwrap();
+        assert_eq!(full.len(), u32::MAX);
+        assert!(full.contains(0));
+        assert!(full.contains(u32::MAX - 1));
+        assert!(!full.contains(u32::MAX));
+        for offset in [0, u32::MAX] {
+            let empty = Span::empty(offset);
+            assert_eq!(empty, Span::new(offset, offset).unwrap());
+            assert_eq!(empty.len(), 0);
+            assert!(empty.is_empty());
+            assert!(!empty.contains(offset));
+        }
     }
 }

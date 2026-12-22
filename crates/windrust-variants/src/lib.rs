@@ -6,7 +6,7 @@
 use std::{collections::BTreeMap, error::Error, fmt};
 
 use serde::Serialize;
-use windrust_css_ir::{ContainerWidthOrder, CssRule, CONTAINER_WIDTH_ORDER_ZERO};
+use windrust_css_ir::{ContainerWidthOrder, CssRule, CONTAINER_WIDTH_UNIT_SLOTS};
 use windrust_diagnostics::{Diagnostic, DiagnosticCode};
 use windrust_span::{SourceId, Span};
 use windrust_syntax::selector_subject_end;
@@ -1545,23 +1545,14 @@ pub fn container_width_constraint_ordering(
     candidate: &CandidateAst<'_>,
     theme: &Theme,
 ) -> ContainerWidthOrder {
-    let mut ordering = CONTAINER_WIDTH_ORDER_ZERO;
-    for variant in candidate.variants() {
+    ContainerWidthOrder::from_constraints(candidate.variants().iter().filter_map(|variant| {
         let VariantKind::Named { name, value, modifier } = variant.kind() else {
-            continue;
+            return None;
         };
-        let Some((is_max, unit, magnitude)) = container_width_key(name, value, modifier, theme)
-        else {
-            continue;
-        };
-        if is_max {
-            let inverted = ((1_u32 << 28) - 1).saturating_sub(magnitude);
-            ordering[1][unit] = ordering[1][unit].max(inverted);
-        } else {
-            ordering[0][unit] = ordering[0][unit].max(magnitude);
-        }
-    }
-    ordering
+        let (is_max, unit, magnitude) = container_width_key(name, value, modifier, theme)?;
+        let rank = if is_max { ((1_u32 << 28) - 1).saturating_sub(magnitude) } else { magnitude };
+        Some((is_max, unit, rank))
+    }))
 }
 
 fn container_width_key(
@@ -1599,22 +1590,67 @@ fn container_width_key(
 
 fn container_length_key(value: &str) -> (usize, u32) {
     let Some((magnitude, unit)) = split_length(value) else {
-        return (15, 1);
+        return (CONTAINER_WIDTH_UNIT_SLOTS - 1, 1);
     };
-    let unit_rank = match unit.to_ascii_lowercase().as_str() {
+    // Each recognized unit keeps its own slot (slots 0..=17 preserve the
+    // relative order of the earlier unit families), so magnitudes are only
+    // ever compared within one unit. Preserve the previous magnitude encoding.
+    let unit = unit.to_ascii_lowercase();
+    let unit_rank = match unit.as_str() {
+        // A unitless length is read as pixels, matching `breakpoint_width_px`.
         "" | "px" => 0,
         "rem" => 1,
         "em" => 2,
-        "vw" | "svw" | "lvw" | "dvw" => 3,
-        "vh" | "svh" | "lvh" | "dvh" => 4,
-        "cqw" => 5,
-        "cqh" => 6,
-        "cqi" => 7,
-        "cqb" => 8,
-        "cqmin" => 9,
-        "cqmax" => 10,
-        "%" => 11,
-        _ => 15,
+        "vw" => 3,
+        "svw" => 4,
+        "lvw" => 5,
+        "dvw" => 6,
+        "vh" => 7,
+        "svh" => 8,
+        "lvh" => 9,
+        "dvh" => 10,
+        "cqw" => 11,
+        "cqh" => 12,
+        "cqi" => 13,
+        "cqb" => 14,
+        "cqmin" => 15,
+        "cqmax" => 16,
+        "%" => 17,
+        // Common absolute, font-relative and viewport units have distinct slots.
+        "ch" => 18,
+        "ex" => 19,
+        "cap" => 20,
+        "ic" => 21,
+        "lh" => 22,
+        "rlh" => 23,
+        "pt" => 24,
+        "pc" => 25,
+        "in" => 26,
+        "cm" => 27,
+        "mm" => 28,
+        "q" => 29,
+        "vmin" => 30,
+        "vmax" => 31,
+        "vb" => 32,
+        "vi" => 33,
+        "svb" => 34,
+        "svi" => 35,
+        "svmin" => 36,
+        "svmax" => 37,
+        "lvb" => 38,
+        "lvi" => 39,
+        "lvmin" => 40,
+        "lvmax" => 41,
+        "dvb" => 42,
+        "dvi" => 43,
+        "dvmin" => 44,
+        "dvmax" => 45,
+        "rcap" => 46,
+        "rch" => 47,
+        "rex" => 48,
+        "ric" => 49,
+        // Unsupported lengths are grouped without magnitude comparisons.
+        _ => return (CONTAINER_WIDTH_UNIT_SLOTS - 1, 1),
     };
     (unit_rank, ordered_float_bits(magnitude) >> 4)
 }
@@ -1673,7 +1709,8 @@ mod tests {
     use windrust_theme::Theme;
 
     use super::{
-        apply, width_variant_ordering, VariantDefinition, VariantErrorKind, VariantRegistry,
+        apply, container_width_constraint_ordering, width_variant_ordering, VariantDefinition,
+        VariantErrorKind, VariantRegistry,
     };
 
     fn base_rule() -> CssRule {
@@ -1709,6 +1746,92 @@ mod tests {
         assert_eq!(super::responsive_width_order(100.0, false, &empty), 500);
         assert_eq!(super::container_length_key("1e2em"), super::container_length_key("100em"));
         assert_ne!(super::container_length_key("1em"), super::container_length_key("1rem"));
+    }
+
+    #[test]
+    fn distinct_container_units_and_lengths_keep_distinct_ordering_keys() {
+        // Distinct units never share a slot, even within one viewport family.
+        assert_ne!(super::container_length_key("10vw").0, super::container_length_key("10svw").0);
+        assert_ne!(super::container_length_key("10vh").0, super::container_length_key("10dvh").0);
+        assert_ne!(super::container_length_key("10ch").0, super::container_length_key("2pt").0);
+        // Unparseable lengths keep the dedicated last slot.
+        assert_eq!(super::container_length_key("var(--w)").0, 50);
+        // Equal spellings of one length tie; ordinary distinct lengths remain ordered.
+        assert_eq!(super::container_length_key("100px"), super::container_length_key("1e2px"));
+        assert!(super::container_length_key("100px") < super::container_length_key("101px"));
+
+        let theme = Theme::default();
+        let ordering = |raw: &str| {
+            let candidate = parse(raw).expect("container candidate is valid");
+            container_width_constraint_ordering(&candidate, &theme)
+        };
+        // Same unit: ascending minima, descending maxima.
+        assert!(ordering("cq-[500px]:p-4") < ordering("cq-[600px]:p-4"));
+        assert!(ordering("@max-[600px]:p-4") < ordering("@max-[500px]:p-4"));
+        // Different units are not magnitude-compared: the vw slot is empty for
+        // the svw candidate, so it sorts first regardless of magnitude.
+        assert!(ordering("cq-[999svw]:p-4") < ordering("cq-[1vw]:p-4"));
+    }
+
+    #[test]
+    fn additional_units_keep_same_unit_min_and_max_ordering() {
+        let theme = Theme::default();
+        let ordering = |raw: &str| {
+            let candidate = parse(raw).expect("container candidate is valid");
+            container_width_constraint_ordering(&candidate, &theme)
+        };
+        // Every additional length unit keeps
+        // same-unit ordering for minima (ascending) and maxima (descending).
+        for unit in [
+            "vmax", "vb", "vi", "svb", "svi", "svmin", "svmax", "lvb", "lvi", "lvmin", "lvmax",
+            "dvb", "dvi", "dvmin", "dvmax", "rcap", "rch", "rex", "ric",
+        ] {
+            assert!(
+                ordering(&format!("cq-[500{unit}]:p-4")) < ordering(&format!("cq-[600{unit}]:p-4")),
+                "minima in {unit} must order by magnitude"
+            );
+            assert!(
+                ordering(&format!("@max-[600{unit}]:p-4"))
+                    < ordering(&format!("@max-[500{unit}]:p-4")),
+                "maxima in {unit} must order by descending magnitude"
+            );
+            // Equal spellings tie; close distinct lengths stay ordered.
+            assert_eq!(
+                super::container_length_key(&format!("1e2{unit}")),
+                super::container_length_key(&format!("100{unit}"))
+            );
+            assert!(
+                super::container_length_key(&format!("100{unit}"))
+                    < super::container_length_key(&format!("101{unit}"))
+            );
+        }
+        // The fallback group and existing units keep their previous keys.
+        assert_eq!(super::container_length_key("var(--w)"), (50, 1));
+        assert_eq!(super::container_length_key("100px").0, 0);
+        assert_eq!(super::container_length_key("100vmin").0, 30);
+    }
+
+    #[test]
+    fn additional_units_have_independent_stacked_slots() {
+        let theme = Theme::default();
+        let ordering = |raw: &str| {
+            let candidate = parse(raw).expect("container candidate is valid");
+            container_width_constraint_ordering(&candidate, &theme)
+        };
+        assert!(ordering("cq-[999svmax]:p-4") < ordering("cq-[1vmax]:p-4"));
+        assert!(ordering("@max-[999vmax]:p-4") > ordering("@max-[1svmax]:p-4"));
+        let stacked = ordering("cq-[10vmax]:cq-[20svmax]:p-4");
+        let first = super::container_length_key("10vmax").0;
+        let second = super::container_length_key("20svmax").0;
+        assert_ne!(first, second);
+        assert_eq!(
+            stacked,
+            super::ContainerWidthOrder::from_constraints([
+                (false, first, super::container_length_key("10vmax").1),
+                (false, second, super::container_length_key("20svmax").1),
+            ])
+        );
+        assert_ne!(ordering("cq-[10vmax]:p-4"), stacked);
     }
 
     #[test]
@@ -1830,9 +1953,14 @@ mod tests {
         assert!(rule.has_variant_context());
 
         let plain = parse("p-4").expect("candidate is valid");
-        let rule = apply(&plain, base_rule(), &Theme::default(), &registry)
+        let plain_rule = apply(&plain, base_rule(), &Theme::default(), &registry)
             .expect("unvarianted rule applies");
-        assert!(!rule.has_variant_context());
+        assert!(!plain_rule.has_variant_context());
+        assert_eq!(
+            plain_rule.compare_order(&rule),
+            std::cmp::Ordering::Less,
+            "rank-zero varianted rule must serialize after the unvarianted body"
+        );
     }
 
     #[test]

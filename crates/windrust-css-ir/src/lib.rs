@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -178,17 +179,69 @@ impl BrowserSupportReport {
     }
 }
 
+/// Number of unit slots in each serialized container-width ordering row.
+pub const CONTAINER_WIDTH_UNIT_SLOTS: usize = 51;
+
 /// Per-unit container-query width ordering slots.
 ///
-/// Index 0 stores lower-bound constraints and index 1 stores inverted upper-bound constraints.
-/// Keeping unit families separate avoids letting an unrelated constraint mask same-unit ordering.
-pub type ContainerWidthOrder = [[u32; 16]; 2];
+/// Constraints are sparse: ordinary rules have none and allocate nothing, and cloned
+/// rules share their constraints. The serialized shape remains two dense rows (lower
+/// bounds then inverted upper bounds), with each unit retaining its own slot.
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ContainerWidthOrder(Option<Arc<[u64]>>);
 
 /// Zero value for candidates without container-width constraints.
-pub const CONTAINER_WIDTH_ORDER_ZERO: ContainerWidthOrder = [[0; 16]; 2];
+pub const CONTAINER_WIDTH_ORDER_ZERO: ContainerWidthOrder = ContainerWidthOrder(None);
+
+impl ContainerWidthOrder {
+    /// Builds a key from `(upper_bound, unit_slot, rank)` constraints.
+    ///
+    /// Zero ranks are omitted. Repeated slots retain the largest rank, representing the
+    /// tightest constraint.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a unit slot is not below [`CONTAINER_WIDTH_UNIT_SLOTS`].
+    #[must_use]
+    pub fn from_constraints(constraints: impl IntoIterator<Item = (bool, usize, u32)>) -> Self {
+        let mut entries = constraints.into_iter().filter_map(|(upper, unit, rank)| {
+            assert!(unit < CONTAINER_WIDTH_UNIT_SLOTS, "container unit slot out of range");
+            let slot = usize::from(upper) * CONTAINER_WIDTH_UNIT_SLOTS + unit;
+            // Earlier nonzero slots beat any values in later slots. Put the inverse
+            // slot number above the rank and compare sorted packed entries directly.
+            let priority = (2 * CONTAINER_WIDTH_UNIT_SLOTS - slot) as u64;
+            (rank != 0).then_some((priority << 32) | u64::from(rank))
+        });
+        let Some(first) = entries.next() else {
+            return CONTAINER_WIDTH_ORDER_ZERO;
+        };
+        let Some(second) = entries.next() else {
+            return Self(Some(Arc::from([first])));
+        };
+        let mut ranked = vec![first, second];
+        ranked.extend(entries);
+        ranked.sort_unstable_by_key(|&entry| Reverse(entry));
+        ranked.dedup_by_key(|entry| *entry >> 32);
+        Self(Some(ranked.into()))
+    }
+}
+
+impl Serialize for ContainerWidthOrder {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut rows = [[0; CONTAINER_WIDTH_UNIT_SLOTS]; 2];
+        if let Some(entries) = &self.0 {
+            for &entry in entries.iter() {
+                let slot = 2 * CONTAINER_WIDTH_UNIT_SLOTS - (entry >> 32) as usize;
+                rows[slot / CONTAINER_WIDTH_UNIT_SLOTS][slot % CONTAINER_WIDTH_UNIT_SLOTS] =
+                    entry as u32;
+            }
+        }
+        [rows[0].as_slice(), rows[1].as_slice()].serialize(serializer)
+    }
+}
 
 /// A stable ordering key assigned before CSS serialization.
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct OrderKey {
     layer: u16,
     variant: u16,
@@ -197,6 +250,12 @@ pub struct OrderKey {
     utility: u16,
     modifier: u16,
     tie_breaker: u64,
+}
+
+impl Default for OrderKey {
+    fn default() -> Self {
+        Self::new(0, 0, 0, 0)
+    }
 }
 
 impl OrderKey {
@@ -216,19 +275,19 @@ impl OrderKey {
 
     /// Returns the layer ordering component.
     #[must_use]
-    pub const fn layer(self) -> u16 {
+    pub const fn layer(&self) -> u16 {
         self.layer
     }
 
     /// Returns the variant ordering component.
     #[must_use]
-    pub const fn variant(self) -> u16 {
+    pub const fn variant(&self) -> u16 {
         self.variant
     }
 
     /// Returns the responsive-width interval ordering component.
     #[must_use]
-    pub const fn width_order(self) -> u64 {
+    pub const fn width_order(&self) -> u64 {
         self.width_order
     }
 
@@ -241,7 +300,7 @@ impl OrderKey {
 
     /// Returns a copy with an explicit container-width ordering component.
     #[must_use]
-    pub const fn with_container_width_order(
+    pub fn with_container_width_order(
         mut self,
         container_width_order: ContainerWidthOrder,
     ) -> Self {
@@ -251,13 +310,13 @@ impl OrderKey {
 
     /// Returns the utility ordering component.
     #[must_use]
-    pub const fn utility(self) -> u16 {
+    pub const fn utility(&self) -> u16 {
         self.utility
     }
 
     /// Returns the modifier ordering component.
     #[must_use]
-    pub const fn modifier(self) -> u16 {
+    pub const fn modifier(&self) -> u16 {
         self.modifier
     }
 
@@ -270,13 +329,13 @@ impl OrderKey {
 
     /// Returns the deterministic tie-breaker component.
     #[must_use]
-    pub const fn tie_breaker(self) -> u64 {
+    pub const fn tie_breaker(&self) -> u64 {
         self.tie_breaker
     }
 
     /// Converts this legacy compact key into the wide vNext ordering model.
     #[must_use]
-    pub const fn rule_order(self) -> RuleOrderKey {
+    pub fn rule_order(self) -> RuleOrderKey {
         RuleOrderKey {
             layer: self.layer,
             variant_order: self.variant as u32,
@@ -290,7 +349,7 @@ impl OrderKey {
 }
 
 /// Wide semantic ordering key used by vNext introspection and serializers.
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct RuleOrderKey {
     /// Cascade layer order.
     pub layer: u16,
@@ -306,6 +365,12 @@ pub struct RuleOrderKey {
     pub modifier_order: u16,
     /// Stable candidate tie-breaker.
     pub candidate_tiebreaker: u64,
+}
+
+impl Default for RuleOrderKey {
+    fn default() -> Self {
+        Self::new(0, 0, 0, 0, 0)
+    }
 }
 
 impl RuleOrderKey {
@@ -338,7 +403,7 @@ impl RuleOrderKey {
 
     /// Returns a copy with an explicit container-width ordering component.
     #[must_use]
-    pub const fn with_container_width_order(
+    pub fn with_container_width_order(
         mut self,
         container_width_order: ContainerWidthOrder,
     ) -> Self {
@@ -348,7 +413,7 @@ impl RuleOrderKey {
 
     /// Converts this key to the compact CSS IR key when all ranks fit in `u16`.
     #[must_use]
-    pub const fn compact(self) -> Option<OrderKey> {
+    pub fn compact(self) -> Option<OrderKey> {
         if self.variant_order > u16::MAX as u32 || self.utility_order > u16::MAX as u32 {
             return None;
         }
@@ -494,8 +559,8 @@ impl CssRule {
 
     /// Returns this rule's compact ordering key. Use [Self::compare_order] for cascade sorting.
     #[must_use]
-    pub const fn order(&self) -> OrderKey {
-        self.order
+    pub fn order(&self) -> OrderKey {
+        self.order.clone()
     }
 
     /// Sets the remaining variant ranks, highest first, after the compact key's primary rank.
@@ -547,6 +612,10 @@ impl CssRule {
         let b = &other.order;
         (a.layer, a.variant, a.width_order, &a.container_width_order)
             .cmp(&(b.layer, b.variant, b.width_order, &b.container_width_order))
+            // A varianted rule whose rank is zero ties with the unvarianted body
+            // on every numeric component; the semantic context breaks the tie so
+            // the varianted rule still serializes after the body.
+            .then_with(|| self.varianted.cmp(&other.varianted))
             .then_with(|| self.stacked_variant_order.len().cmp(&other.stacked_variant_order.len()))
             // For equally deep stacks, higher secondary ranks precede lower
             // ones, so md:focus comes before md:hover regardless of the hash.
@@ -648,7 +717,7 @@ impl CssRule {
     pub fn with_selector(&self, selector: impl Into<String>) -> Option<Self> {
         match &self.kind {
             RuleKind::Style { declarations, .. } => Some(
-                Self::style(self.order, selector, declarations.clone())
+                Self::style(self.order.clone(), selector, declarations.clone())
                     .with_stacked_variant_order(self.stacked_variant_order.clone())
                     .with_variant_context(self.varianted),
             ),
@@ -671,7 +740,7 @@ impl CssRule {
     #[must_use]
     pub fn with_important(&self, important: bool) -> Self {
         Self {
-            order: self.order,
+            order: self.order.clone(),
             stacked_variant_order: self.stacked_variant_order.clone(),
             varianted: self.varianted,
             kind: map_important(&self.kind, important),
@@ -694,7 +763,7 @@ impl CssRule {
         F: FnMut(&str) -> String,
     {
         Self {
-            order: self.order,
+            order: self.order.clone(),
             stacked_variant_order: self.stacked_variant_order.clone(),
             varianted: self.varianted,
             kind: map_rule_kind(&self.kind, &mut mapper),
@@ -1402,7 +1471,7 @@ where
             children: children
                 .iter()
                 .map(|child| CssRule {
-                    order: child.order,
+                    order: child.order.clone(),
                     stacked_variant_order: child.stacked_variant_order.clone(),
                     varianted: child.varianted,
                     kind: map_rule_kind(&child.kind, mapper),
@@ -1572,6 +1641,72 @@ mod tests {
     }
 
     #[test]
+    fn container_order_serializes_as_two_flat_rows() {
+        let order = super::ContainerWidthOrder::from_constraints([(false, 49, 17), (true, 50, 23)]);
+        let json = serde_json::to_value(OrderKey::default().with_container_width_order(order))
+            .expect("order serializes");
+        assert_eq!(json["container_width_order"][0][49], 17);
+        assert_eq!(json["container_width_order"][1][50], 23);
+        assert_eq!(json["container_width_order"][0].as_array().unwrap().len(), 51);
+    }
+
+    #[test]
+    fn sparse_container_order_matches_dense_comparison_and_keeps_tightest_bounds() {
+        use super::{ContainerWidthOrder, CONTAINER_WIDTH_UNIT_SLOTS};
+
+        assert!(std::mem::size_of::<OrderKey>() <= 48);
+        let samples: &[&[(bool, usize, u32)]] = &[
+            &[],
+            &[(false, 0, 0)],
+            &[(false, 0, 1)],
+            &[(false, 1, 25)],
+            &[(true, 0, 15)],
+            &[(true, 50, 15)],
+            &[(true, 50, 15), (false, 1, 25)],
+            &[(false, 1, 25), (true, 50, 15), (false, 1, 10)],
+            &[(false, 0, 1), (false, 50, 255), (true, 50, 30)],
+            &[(false, 50, 255), (false, 0, 1), (true, 50, 30), (true, 50, 2)],
+            &[(false, 50, 1), (true, 49, 30), (true, 50, 30)],
+        ];
+        let keys: Vec<_> = samples
+            .iter()
+            .map(|sample| {
+                let mut dense = [[0; CONTAINER_WIDTH_UNIT_SLOTS]; 2];
+                for &(upper, unit, rank) in *sample {
+                    let raw = &mut dense[usize::from(upper)][unit];
+                    *raw = (*raw).max(rank);
+                }
+                (ContainerWidthOrder::from_constraints(sample.iter().copied()), dense)
+            })
+            .collect();
+        for (left, dense_left) in &keys {
+            for (right, dense_right) in &keys {
+                assert_eq!(left.cmp(right), dense_left.cmp(dense_right));
+            }
+        }
+    }
+
+    #[test]
+    fn rank_zero_varianted_rule_serializes_after_the_unvarianted_body() {
+        // The varianted rule has the lower utility rank, so it would sort
+        // first on utility alone; its semantic variant context must win.
+        let varianted = rule(OrderKey::new(0, 0, 0, 0), ".zero\\:p-4", "padding", "1rem")
+            .with_variant_context(true);
+        let plain = rule(OrderKey::new(0, 0, 9, 0), ".p-4", "padding", "2rem");
+
+        assert_eq!(plain.compare_order(&varianted), std::cmp::Ordering::Less);
+        assert_eq!(varianted.compare_order(&plain), std::cmp::Ordering::Greater);
+
+        let mut document = CssDocument::new();
+        document.push(varianted);
+        document.push(plain);
+        assert_eq!(
+            document.to_css(CssSerializationMode::Minified),
+            ".p-4{padding:2rem;}.zero\\:p-4{padding:1rem;}"
+        );
+    }
+
+    #[test]
     fn pretty_serialization_supports_nested_at_rules_and_important_values() {
         let style = CssRule::style(
             OrderKey::default(),
@@ -1592,7 +1727,7 @@ mod tests {
     #[test]
     fn wide_order_keys_and_dependencies_round_trip() {
         let key = RuleOrderKey::new(1, 2, 3, 4, 5);
-        assert_eq!(key.compact().expect("ranks fit").rule_order(), key);
+        assert_eq!(key.clone().compact().expect("ranks fit").rule_order(), key);
         let declaration =
             CssDeclaration::new("background", "var(--stops)").with_dependency("--stops");
         assert_eq!(declaration.dependencies()[0].name, "--stops");

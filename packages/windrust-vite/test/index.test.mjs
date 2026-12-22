@@ -109,6 +109,12 @@ test("validates Vite options before constructing a compiler", () => {
     { native: FakeNativeCompiler, virtualModuleId: 42 },
     { native: FakeNativeCompiler, scope: "x" }, { native: FakeNativeCompiler, pretty: null }
   ]) assert.throws(() => windrust(invalid));
+  for (const virtualModuleId of ["", "   ", "\t\n"]) {
+    assert.throws(
+      () => windrust({ native: FakeNativeCompiler, virtualModuleId }),
+      { name: "TypeError", message: /virtualModuleId/ },
+    );
+  }
   assert.equal(constructed, 0);
   const plugin = windrust({ native: FakeNativeCompiler, include: [/\.html$/], virtualModuleId: "x" });
   assert.equal(constructed, 1);
