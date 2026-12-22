@@ -973,7 +973,7 @@ struct StylesheetSnapshot {
     files: BTreeMap<PathBuf, StylesheetFile>,
     referenced: BTreeSet<PathBuf>,
     restricted_dependencies: BTreeMap<PathBuf, PathBuf>,
-    input_targets: BTreeMap<PathBuf, PathBuf>,
+    input_targets: BTreeMap<PathBuf, (PathBuf, bool)>,
     input_aliases: BTreeSet<PathBuf>,
     // Authored composition depends on this snapshot and active configuration,
     // not on the candidates discovered in other source files.
@@ -1007,7 +1007,15 @@ impl StylesheetSnapshot {
                 .inputs
                 .iter()
                 .chain(&options.stylesheet_inputs)
-                .filter_map(|path| fs::canonicalize(path).ok().map(|target| (path.clone(), target)))
+                .filter_map(|path| {
+                    let target = fs::canonicalize(path).ok()?;
+                    // Direct source files can be deleted and recreated incrementally.
+                    // Link targets, directories and authored stylesheets need a reload.
+                    let direct_source = target.is_file()
+                        && !is_stylesheet(&target)
+                        && !path.ancestors().any(is_symbolic_link);
+                    Some((path.clone(), (target, direct_source)))
+                })
                 .collect(),
             input_aliases: options
                 .inputs
@@ -1080,8 +1088,15 @@ impl StylesheetSnapshot {
     }
 
     fn resolved_input_targets_changed(&self) -> bool {
-        self.input_targets.iter().any(|(path, target)| {
-            fs::canonicalize(path).map_or(true, |resolved| &resolved != target)
+        self.input_targets.iter().any(|(path, (target, direct_source))| {
+            match fs::canonicalize(path) {
+                Ok(resolved) => &resolved != target,
+                Err(error) => {
+                    !direct_source
+                        || error.kind() != io::ErrorKind::NotFound
+                        || path.ancestors().any(is_symbolic_link)
+                }
+            }
         })
     }
 
@@ -2342,6 +2357,73 @@ mod tests {
         symlink(temp.path().join("missing.html"), &broken).unwrap();
         let error = collect_files(std::slice::from_ref(&broken), None).unwrap_err();
         assert!(error.to_string().contains("broken.html"));
+    }
+
+    #[test]
+    fn watch_removes_deleted_explicit_source_and_keeps_surviving_sources_live() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let first = root.join("first.html");
+        let second = root.join("second.html");
+        let output = root.join("out.css");
+        fs::write(&first, r#"<div class="flex"></div>"#).unwrap();
+        fs::write(&second, r#"<div class="grid"></div>"#).unwrap();
+        let mut options = watch_test_options(&first, output.clone());
+        options.inputs.push(second.clone());
+
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        let mut compiler = super::make_compiler(&options, &snapshot).unwrap();
+        let mut known = BTreeMap::new();
+        assert!(
+            refresh_sources(&mut compiler, &snapshot.inputs, Some(&output), &mut known).unwrap()
+        );
+        assert!(super::emit_watch(&mut compiler, &options, &snapshot).unwrap());
+        assert!(fs::read_to_string(&output).unwrap().contains(".flex{display:flex;}"));
+
+        let event = |path: &PathBuf| Event::new(EventKind::Any).add_path(path.clone());
+        fs::remove_file(&first).unwrap();
+        assert!(!snapshot.resolved_input_targets_changed());
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[event(&first)],
+            &options,
+            &mut known,
+            &snapshot,
+            false
+        )
+        .unwrap());
+        let css = fs::read_to_string(&output).unwrap();
+        assert!(!css.contains(".flex{"));
+        assert!(css.contains(".grid{display:grid;}"));
+
+        fs::write(&second, r#"<div class="block"></div>"#).unwrap();
+        assert!(!snapshot.resolved_input_targets_changed());
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[event(&second)],
+            &options,
+            &mut known,
+            &snapshot,
+            false
+        )
+        .unwrap());
+        let css = fs::read_to_string(&output).unwrap();
+        assert!(css.contains(".block{display:block;}"));
+        assert!(!css.contains(".grid{"));
+
+        fs::write(&first, r#"<div class="flex"></div>"#).unwrap();
+        assert!(!snapshot.resolved_input_targets_changed());
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[event(&first)],
+            &options,
+            &mut known,
+            &snapshot,
+            false
+        )
+        .unwrap());
+        assert!(fs::read_to_string(&output).unwrap().contains(".flex{display:flex;}"));
+        assert_eq!(known.len(), 2);
     }
 
     #[cfg(unix)]
