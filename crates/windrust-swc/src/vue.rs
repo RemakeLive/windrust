@@ -96,7 +96,8 @@ fn extract_vue_setup_impl<'s, 'b>(
             _ => Err(error),
         })
         .map_err(|error| VueClassExtractionError { source: VueClassSource::Script, error })?;
-    let mut visitor = CandidateVisitor::new(script, base, Bindings::collect(&program), false);
+    let bindings = Bindings::collect(&program);
+    let mut visitor = CandidateVisitor::new(script, base, &bindings, false);
     program.visit_with(&mut visitor);
     let helpers = visitor
         .finish()

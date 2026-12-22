@@ -195,11 +195,59 @@ fn extract_candidates(
     source_kind: SourceKind,
     include_jsx: bool,
 ) -> Result<Vec<ExtractedCandidate<'_>>, ExtractionError> {
-    validate_source_len(source.len()).map_err(ExtractionError::source_too_large)?;
     let (program, base) = parse_program(source, source_kind)?;
-    let mut visitor = CandidateVisitor::new(source, base, Bindings::collect(&program), include_jsx);
+    let bindings = Bindings::collect(&program);
+    collect_candidates(&program, base, &bindings, source, include_jsx)
+}
+
+fn collect_candidates<'source>(
+    program: &Program,
+    base: BytePos,
+    bindings: &Bindings,
+    source: &'source str,
+    include_jsx: bool,
+) -> Result<Vec<ExtractedCandidate<'source>>, ExtractionError> {
+    let mut visitor = CandidateVisitor::new(source, base, bindings, include_jsx);
     program.visit_with(&mut visitor);
     visitor.finish()
+}
+
+/// Parsed JavaScript-family source that can be shared by multiple editor queries.
+///
+/// All offsets and extracted spans are relative to the text originally passed to [`Self::parse`].
+#[derive(Debug)]
+pub struct ParsedSource {
+    source: std::sync::Arc<str>,
+    program: Program,
+    base: BytePos,
+    bindings: Bindings,
+}
+
+impl ParsedSource {
+    /// Parses source and records class-helper name resolution for subsequent queries.
+    pub fn parse(
+        source: impl Into<std::sync::Arc<str>>,
+        source_kind: SourceKind,
+    ) -> Result<Self, ExtractionError> {
+        let source = source.into();
+        let (program, base) = parse_program(&source, source_kind)?;
+        let bindings = Bindings::collect(&program);
+        Ok(Self { source, program, base, bindings })
+    }
+
+    /// Extracts candidates from the source text supplied to [`Self::parse`].
+    pub fn candidates(&self) -> Result<Vec<ExtractedCandidate<'_>>, ExtractionError> {
+        collect_candidates(&self.program, self.base, &self.bindings, &self.source, true)
+    }
+
+    /// Returns a static class list at the specified original source byte offset, if any.
+    #[must_use]
+    pub fn static_class_list_at_offset(&self, offset: u32) -> Option<String> {
+        let mut visitor =
+            ClassListVisitor { base: self.base, offset, bindings: &self.bindings, result: None };
+        self.program.visit_with(&mut visitor);
+        visitor.result
+    }
 }
 
 /// Returns the static class list at `offset`: the content of a JSX `class`/`className`
@@ -216,12 +264,7 @@ pub fn static_class_list_at_offset(
     source_kind: SourceKind,
     offset: u32,
 ) -> Result<Option<String>, ExtractionError> {
-    validate_source_len(source.len()).map_err(ExtractionError::source_too_large)?;
-    let (program, base) = parse_program(source, source_kind)?;
-    let mut visitor =
-        ClassListVisitor { base, offset, bindings: Bindings::collect(&program), result: None };
-    program.visit_with(&mut visitor);
-    Ok(visitor.result)
+    Ok(ParsedSource::parse(source, source_kind)?.static_class_list_at_offset(offset))
 }
 
 fn parse_program(
@@ -547,17 +590,22 @@ fn source_offset(span: SwcSpan, base: BytePos) -> Option<u32> {
     span.lo.0.checked_sub(base.0)
 }
 
-struct CandidateVisitor<'source> {
+struct CandidateVisitor<'source, 'bindings> {
     source: &'source str,
     base: BytePos,
-    bindings: Bindings,
+    bindings: &'bindings Bindings,
     include_jsx: bool,
     candidates: Vec<ExtractedCandidate<'source>>,
     error: Option<ExtractionError>,
 }
 
-impl<'source> CandidateVisitor<'source> {
-    fn new(source: &'source str, base: BytePos, bindings: Bindings, include_jsx: bool) -> Self {
+impl<'source, 'bindings> CandidateVisitor<'source, 'bindings> {
+    fn new(
+        source: &'source str,
+        base: BytePos,
+        bindings: &'bindings Bindings,
+        include_jsx: bool,
+    ) -> Self {
         Self { source, base, bindings, include_jsx, candidates: Vec::new(), error: None }
     }
 
@@ -642,7 +690,7 @@ impl<'source> CandidateVisitor<'source> {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Bindings {
     aliases: BTreeMap<String, String>,
     namespaces: BTreeSet<String>,
@@ -1122,7 +1170,7 @@ fn helper_objects(helper: &str) -> ObjectClasses {
     }
 }
 
-impl Visit for CandidateVisitor<'_> {
+impl Visit for CandidateVisitor<'_, '_> {
     fn visit_call_expr(&mut self, node: &CallExpr) {
         if let Some(helper) = self.bindings.helper(node) {
             let objects = helper_objects(helper);
@@ -1164,7 +1212,7 @@ impl Visit for CandidateVisitor<'_> {
     }
 }
 
-impl CandidateVisitor<'_> {
+impl CandidateVisitor<'_, '_> {
     fn add_jsx_class_expression(&mut self, expression: &Expr) {
         visit_class_literals(
             expression,
@@ -1179,14 +1227,14 @@ impl CandidateVisitor<'_> {
     }
 }
 
-struct ClassListVisitor {
+struct ClassListVisitor<'bindings> {
     base: BytePos,
     offset: u32,
-    bindings: Bindings,
+    bindings: &'bindings Bindings,
     result: Option<String>,
 }
 
-impl ClassListVisitor {
+impl ClassListVisitor<'_> {
     fn contains(&self, span: SwcSpan) -> bool {
         let start = span.lo.0.saturating_sub(self.base.0);
         let end = span.hi.0.saturating_sub(self.base.0);
@@ -1210,7 +1258,7 @@ impl ClassListVisitor {
     }
 }
 
-impl Visit for ClassListVisitor {
+impl Visit for ClassListVisitor<'_> {
     fn visit_jsx_attr_or_spread(&mut self, node: &JSXAttrOrSpread) {
         if let (None, JSXAttrOrSpread::SpreadElement(spread)) = (&self.result, node) {
             if self.contains(spread.expr.span()) {

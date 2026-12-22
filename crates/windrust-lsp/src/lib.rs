@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -37,7 +37,7 @@ use windrust_diagnostics::Severity;
 use windrust_extractor::{extract_for_framework, Framework};
 use windrust_scanner::ExtractionMode;
 use windrust_span::{SourceId, Span};
-use windrust_swc::{extract as extract_swc, SourceKind as SwcSourceKind};
+use windrust_swc::{ParsedSource, SourceKind as SwcSourceKind};
 
 /// The server backend shared by all LSP requests.
 #[derive(Debug)]
@@ -105,6 +105,7 @@ struct DocumentState {
     lifetime: Arc<()>,
     session: Arc<()>,
     text: Arc<str>,
+    analysis: Arc<HostAnalysis>,
     version: i32,
     compiling: bool,
     recovery: bool,
@@ -132,6 +133,7 @@ struct CompileJob {
     lifetime: Arc<()>,
     session: Arc<()>,
     text: Arc<str>,
+    analysis: Arc<HostAnalysis>,
     version: i32,
     semantics: Arc<Compiler>,
     compiler: Option<Compiler>,
@@ -153,6 +155,7 @@ impl ServerState {
                     lifetime: Arc::new(()),
                     session: Arc::new(()),
                     text: text.into(),
+                    analysis: Arc::default(),
                     version,
                     compiling: false,
                     recovery: false,
@@ -166,7 +169,12 @@ impl ServerState {
         if version <= document.version {
             return false;
         }
-        document.text = text.into();
+        // Any new text gets a fresh analysis; in-flight requests keep the
+        // old immutable text and cache together.
+        if document.text.as_ref() != text {
+            document.text = text.into();
+            document.analysis = Arc::default();
+        }
         document.version = version;
         true
     }
@@ -225,6 +233,7 @@ impl ServerState {
             lifetime: Arc::clone(&document.lifetime),
             session: Arc::clone(&document.session),
             text: Arc::clone(&document.text),
+            analysis: Arc::clone(&document.analysis),
             version: document.version,
             semantics,
             compiler,
@@ -263,10 +272,20 @@ impl ServerState {
         }
     }
 
-    fn query_snapshot(&self, uri: &Url) -> Option<(Arc<str>, Arc<Compiler>)> {
+    fn query_snapshot(&self, uri: &Url) -> Option<QuerySnapshot> {
         let document = self.documents.get(uri)?;
-        Some((Arc::clone(&document.text), Arc::clone(compiler_for_uri(self, uri))))
+        Some(QuerySnapshot {
+            source: Arc::clone(&document.text),
+            compiler: Arc::clone(compiler_for_uri(self, uri)),
+            analysis: Arc::clone(&document.analysis),
+        })
     }
+}
+
+struct QuerySnapshot {
+    source: Arc<str>,
+    compiler: Arc<Compiler>,
+    analysis: Arc<HostAnalysis>,
 }
 
 impl Backend {
@@ -412,7 +431,8 @@ impl Backend {
             let result = tokio::task::spawn_blocking(move || {
                 let mut compiler =
                     job.compiler.take().unwrap_or_else(|| job.semantics.as_ref().clone());
-                let diagnostics = compile_document(&mut compiler, &job.uri, &job.text);
+                let diagnostics =
+                    compile_with_analysis(&mut compiler, &job.uri, &job.text, &job.analysis);
                 (job, compiler, diagnostics)
             })
             .await;
@@ -647,10 +667,20 @@ impl LanguageServer for Backend {
         let position = params.text_document_position;
         let uri = position.text_document.uri;
         let snapshot = self.lock_state().query_snapshot(&uri);
-        Ok(snapshot.and_then(|(source, compiler)| {
-            completion_items(&compiler, &uri, &source, position.position)
-                .map(CompletionResponse::Array)
-        }))
+        let Some(snapshot) = snapshot else { return Ok(None) };
+        let items = tokio::task::spawn_blocking(move || {
+            complete_with_analysis(
+                &snapshot.compiler,
+                &uri,
+                &snapshot.source,
+                position.position,
+                &snapshot.analysis,
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+        Ok(items.map(CompletionResponse::Array))
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
@@ -658,9 +688,15 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
         let snapshot = self.lock_state().query_snapshot(&uri);
-        let Some((source, compiler)) = snapshot else { return Ok(None) };
+        let Some(snapshot) = snapshot else { return Ok(None) };
         let hover = tokio::task::spawn_blocking(move || {
-            hover_for_document(&compiler, &uri, &source, position)
+            hover_for_document(
+                &snapshot.compiler,
+                &uri,
+                &snapshot.source,
+                position,
+                &snapshot.analysis,
+            )
         })
         .await
         .ok()
@@ -702,16 +738,28 @@ fn compiler_for_uri<'a>(state: &'a ServerState, uri: &Url) -> &'a Arc<Compiler> 
         .map_or(&state.compiler, |workspace| &workspace.compiler)
 }
 
+#[cfg(test)]
 fn completion_items(
     compiler: &Compiler,
     uri: &Url,
     source: &str,
     position: Position,
 ) -> Option<Vec<CompletionItem>> {
-    class_list_for_document(uri, source, position)?;
-    let offset = offset_at(source, position)?;
-    let value_start = class_list_context(source, position)
-        .and_then(|(_, range)| range)
+    complete_with_analysis(compiler, uri, &source.into(), position, &HostAnalysis::default())
+}
+
+fn complete_with_analysis(
+    compiler: &Compiler,
+    uri: &Url,
+    source: &Arc<str>,
+    position: Position,
+    analysis: &HostAnalysis,
+) -> Option<Vec<CompletionItem>> {
+    analysed_class_list(uri, source, position, analysis)?;
+    let offset = analysis.offset_at(source, position)?;
+    let value_start = analysis
+        .markup(source, offset)
+        .and_then(|region| region.unquoted.as_ref())
         .map_or(0, |range| range.start);
     let prefix = source
         .get(value_start..offset)?
@@ -797,13 +845,23 @@ fn same_path(left: &Path, right: &Path) -> bool {
     canonical_left == canonical_right
 }
 
+#[cfg(test)]
 fn compile_document(compiler: &mut Compiler, uri: &Url, content: &str) -> Vec<LspDiagnostic> {
+    compile_with_analysis(compiler, uri, &content.into(), &HostAnalysis::default())
+}
+
+fn compile_with_analysis(
+    compiler: &mut Compiler,
+    uri: &Url,
+    content: &Arc<str>,
+    analysis: &HostAnalysis,
+) -> Vec<LspDiagnostic> {
     let source_id = SourceId::new(uri.to_string());
-    let source = SourceInput::new(source_id.clone(), content.to_owned()).with_path(uri.path());
-    let candidates = extract_candidates(uri, content);
+    let source = SourceInput::new(source_id.clone(), content.to_string()).with_path(uri.path());
+    let candidates = analysis.candidates(uri, content);
     match candidates {
         Ok(candidates) => {
-            if let Err(error) = compiler.update_source_with_candidates(source, candidates) {
+            if let Err(error) = compiler.update_source_with_candidates(source, candidates.clone()) {
                 compiler.remove_source(&source_id);
                 return vec![error_diagnostic(content, error.to_string(), None)];
             }
@@ -903,26 +961,80 @@ impl From<windrust_extractor::ExtractionError> for LspExtractionError {
     }
 }
 
-fn extract_candidates(
-    uri: &Url,
-    content: &str,
-) -> std::result::Result<Vec<CandidateInput>, LspExtractionError> {
-    match file_kind(uri.path()) {
-        FileKind::JavaScript(kind) => Ok(extract_swc(content, kind)?
-            .into_iter()
-            .map(|candidate| {
-                CandidateInput::new(candidate.raw(), candidate.span())
-                    .with_extraction_mode(ExtractionMode::Ast)
-            })
-            .collect()),
-        FileKind::Framework(framework) => Ok(extract_for_framework(content, framework)?
-            .into_iter()
-            .map(|candidate| {
-                CandidateInput::new(candidate.raw(), candidate.span())
-                    .with_extraction_mode(ExtractionMode::Static)
-                    .with_html_attribute(candidate.needs_html_attribute_decoding())
-            })
-            .collect()),
+#[derive(Debug, Default)]
+struct HostAnalysis {
+    parsed_js: OnceLock<std::result::Result<ParsedSource, windrust_swc::ExtractionError>>,
+    candidates: OnceLock<std::result::Result<Vec<CandidateInput>, LspExtractionError>>,
+    markup: OnceLock<Vec<MarkupClass>>,
+    lines: OnceLock<Vec<usize>>,
+}
+
+impl HostAnalysis {
+    fn parsed_js(
+        &self,
+        content: &Arc<str>,
+        kind: SwcSourceKind,
+    ) -> std::result::Result<&ParsedSource, &windrust_swc::ExtractionError> {
+        self.parsed_js.get_or_init(|| ParsedSource::parse(Arc::clone(content), kind)).as_ref()
+    }
+
+    fn offset_at(&self, source: &str, position: Position) -> Option<usize> {
+        let lines = self.lines.get_or_init(|| {
+            let mut start = 0;
+            // Match the host's existing offset semantics: include the EOF
+            // sentinel even when the final line is not newline-terminated.
+            std::iter::once(start)
+                .chain(source.split_inclusive('\n').map(|line| {
+                    start += line.len();
+                    start
+                }))
+                .collect()
+        });
+        let line = usize::try_from(position.line).ok()?;
+        let start = *lines.get(line)?;
+        let end = lines.get(line + 1).copied().unwrap_or(source.len());
+        let text = source.get(start..end)?.trim_end_matches('\n');
+        let mut units = 0_u32;
+        for (index, character) in text.char_indices() {
+            if units >= position.character {
+                return Some(start + index);
+            }
+            units = units.saturating_add(character.len_utf16() as u32);
+        }
+        Some(start + text.len())
+    }
+
+    fn markup(&self, source: &str, offset: usize) -> Option<&MarkupClass> {
+        let regions = self.markup.get_or_init(|| markup_classes(source));
+        let end = regions.partition_point(|region| region.hover.start <= offset);
+        regions.get(end.checked_sub(1)?).filter(|region| offset < region.hover.end)
+    }
+
+    fn candidates(
+        &self,
+        uri: &Url,
+        content: &Arc<str>,
+    ) -> &std::result::Result<Vec<CandidateInput>, LspExtractionError> {
+        self.candidates.get_or_init(|| match file_kind(uri.path()) {
+            FileKind::JavaScript(kind) => Ok(self
+                .parsed_js(content, kind)
+                .map_err(Clone::clone)?
+                .candidates()?
+                .into_iter()
+                .map(|candidate| {
+                    CandidateInput::new(candidate.raw(), candidate.span())
+                        .with_extraction_mode(ExtractionMode::Ast)
+                })
+                .collect()),
+            FileKind::Framework(framework) => Ok(extract_for_framework(content, framework)?
+                .into_iter()
+                .map(|candidate| {
+                    CandidateInput::new(candidate.raw(), candidate.span())
+                        .with_extraction_mode(ExtractionMode::Static)
+                        .with_html_attribute(candidate.needs_html_attribute_decoding())
+                })
+                .collect()),
+        })
     }
 }
 
@@ -1008,10 +1120,11 @@ fn position_at(source: &str, offset: u32) -> Position {
 fn hover_for_document(
     compiler: &Compiler,
     uri: &Url,
-    source: &str,
+    source: &Arc<str>,
     position: Position,
+    analysis: &HostAnalysis,
 ) -> Option<Hover> {
-    let (word, class_list) = hover_candidate(compiler, uri, source, position)?;
+    let (word, class_list) = hover_candidate(compiler, uri, source, position, analysis)?;
     let info = compiler.hover(&word)?;
     let class_list_css = class_list
         .filter(|classes| classes.split_whitespace().nth(1).is_some())
@@ -1031,10 +1144,11 @@ fn hover_for_document(
 fn hover_candidate(
     compiler: &Compiler,
     uri: &Url,
-    source: &str,
+    source: &Arc<str>,
     position: Position,
+    analysis: &HostAnalysis,
 ) -> Option<(String, Option<String>)> {
-    let offset = u32::try_from(offset_at(source, position)?).ok()?;
+    let offset = u32::try_from(analysis.offset_at(source, position)?).ok()?;
     if Path::new(uri.path())
         .extension()
         .and_then(|ext| ext.to_str())
@@ -1043,15 +1157,16 @@ fn hover_candidate(
         return windrust_stylesheet::apply_candidate_at_offset(source, offset)
             .map(|candidate| (candidate.raw().to_owned(), None));
     }
-    if let Some(class_list) = class_list_for_document(uri, source, position) {
-        return word_at_position(source, position).map(|word| (word, Some(class_list)));
+    if let Some(class_list) = analysed_class_list(uri, source, position, analysis) {
+        return word_in_analysis(source, offset as usize, analysis)
+            .map(|word| (word, Some(class_list)));
     }
     // Template extractors also expose candidate spans for embedded script helpers,
     // class directives, and expression forms the interactive preview does not support.
     let FileKind::Framework(framework) = file_kind(uri.path()) else { return None };
     // Avoid parsing a whole template on arbitrary prose/identifier hovers. This
     // fallback recovers generated CSS for recognized but non-previewable forms.
-    let token = word_at_position(source, position)?;
+    let token = word_in_analysis(source, offset as usize, analysis)?;
     let possible_candidate = if framework == Framework::Svelte {
         let token = token.strip_prefix("class:").unwrap_or(&token);
         token.split_once("={").map_or(token, |(class, _)| class)
@@ -1059,41 +1174,63 @@ fn hover_candidate(
         &token
     };
     compiler.hover(possible_candidate)?.css?;
-    extract_for_framework(source, framework)
+    analysis
+        .candidates(uri, source)
+        .as_ref()
         .ok()?
-        .into_iter()
+        .iter()
         .find(|candidate| candidate.span().contains(offset))
         .map(|candidate| (candidate.raw().to_owned(), None))
 }
 
+#[cfg(test)]
 fn class_list_for_document(uri: &Url, source: &str, position: Position) -> Option<String> {
+    analysed_class_list(uri, &source.into(), position, &HostAnalysis::default())
+}
+
+fn analysed_class_list(
+    uri: &Url,
+    source: &Arc<str>,
+    position: Position,
+    analysis: &HostAnalysis,
+) -> Option<String> {
+    let offset = analysis.offset_at(source, position)?;
     if let FileKind::JavaScript(kind) = file_kind(uri.path()) {
-        if let Some(offset) =
-            offset_at(source, position).and_then(|offset| u32::try_from(offset).ok())
+        if let (Ok(offset), Ok(parsed)) = (u32::try_from(offset), analysis.parsed_js(source, kind))
         {
-            match windrust_swc::static_class_list_at_offset(source, kind, offset) {
-                Ok(result) => return result,
-                Err(_) => return class_list_at_position(source, position),
-            }
+            return parsed.static_class_list_at_offset(offset);
         }
     }
-    class_list_at_position(source, position)
+    markup_class_at(source, offset, analysis)
 }
 
+fn markup_class_at(source: &str, offset: usize, analysis: &HostAnalysis) -> Option<String> {
+    let region = analysis.markup(source, offset)?;
+    source.get(region.content.clone()).map(str::to_owned)
+}
+
+#[cfg(test)]
 fn class_list_at_position(source: &str, position: Position) -> Option<String> {
-    class_list_context(source, position).map(|(content, _)| content)
+    markup_class_at(source, offset_at(source, position)?, &HostAnalysis::default())
 }
 
-fn class_list_context(
-    source: &str,
-    position: Position,
-) -> Option<(String, Option<std::ops::Range<usize>>)> {
-    let offset = offset_at(source, position)?;
+#[derive(Debug)]
+struct MarkupClass {
+    hover: std::ops::Range<usize>,
+    content: std::ops::Range<usize>,
+    unquoted: Option<std::ops::Range<usize>>,
+}
+
+fn markup_classes(source: &str) -> Vec<MarkupClass> {
+    let mut regions = Vec::new();
     let bytes = source.as_bytes();
     let mut cursor = 0;
-    while cursor < offset {
+    while cursor < bytes.len() {
         if bytes[cursor..].starts_with(b"<!--") {
-            cursor = source.get(cursor + 4..)?.find("-->")? + cursor + 7;
+            let Some(end) = source.get(cursor + 4..).and_then(|tail| tail.find("-->")) else {
+                break;
+            };
+            cursor += end + 7;
             continue;
         }
         if bytes[cursor] != b'<' || !bytes.get(cursor + 1).is_some_and(|b| is_tag_name_start(*b)) {
@@ -1104,7 +1241,7 @@ fn class_list_context(
         while bytes.get(cursor).is_some_and(|b| is_tag_name_char(*b)) {
             cursor += 1;
         }
-        while cursor < offset {
+        while cursor < bytes.len() {
             cursor = skip_space(bytes, cursor);
             match bytes.get(cursor) {
                 Some(b'>') => {
@@ -1132,27 +1269,32 @@ fn class_list_context(
                 cursor += 1;
                 continue;
             }
-            let attribute = source.get(start..cursor)?;
+            let Some(attribute) = source.get(start..cursor) else { continue };
             if ["className", "v-bind:class", "class:list", ":class", "class"]
                 .iter()
                 .any(|name| attribute.eq_ignore_ascii_case(name))
             {
                 if let Some((open, close, quote)) = quoted_attribute_value(source, cursor) {
-                    if open < offset && offset <= close {
-                        let content = source.get(open + 1..close)?;
+                    if let Some(content) = source.get(open + 1..close) {
                         let dynamic_binding = attribute.starts_with(':')
                             || attribute
                                 .get(..7)
                                 .is_some_and(|name| name.eq_ignore_ascii_case("v-bind:"));
-                        let content = if dynamic_binding {
-                            static_expression_string(content)?
+                        let static_text = if dynamic_binding {
+                            static_expression_string(content)
                         } else {
-                            content
+                            Some(content)
                         };
-                        if content.contains('\\') || (quote == b'`' && content.contains("${")) {
-                            return None;
+                        if let Some(static_text) = static_text.filter(|text| {
+                            !text.contains('\\') && !(quote == b'`' && text.contains("${"))
+                        }) {
+                            let content_start = open + 1 + usize::from(dynamic_binding);
+                            regions.push(MarkupClass {
+                                hover: open + 1..close + 1,
+                                content: content_start..content_start + static_text.len(),
+                                unquoted: None,
+                            });
                         }
-                        return Some((content.to_owned(), None));
                     }
                 }
                 if ["class", "className", "class:list"]
@@ -1174,14 +1316,15 @@ fn class_list_context(
                             }) {
                                 end += 1;
                             }
-                            if start <= offset
-                                && offset <= end
-                                && !source.get(start..end)?.contains(['{', '}'])
+                            if source
+                                .get(start..end)
+                                .is_some_and(|value| !value.contains(['{', '}']))
                             {
-                                return Some((
-                                    source.get(start..end)?.to_owned(),
-                                    Some(start..end),
-                                ));
+                                regions.push(MarkupClass {
+                                    hover: start..end + 1,
+                                    content: start..end,
+                                    unquoted: Some(start..end),
+                                });
                             }
                         }
                     }
@@ -1193,7 +1336,7 @@ fn class_list_context(
             }
         }
     }
-    None
+    regions
 }
 
 fn skip_space(bytes: &[u8], mut cursor: usize) -> usize {
@@ -1327,11 +1470,17 @@ fn quoted_attribute_value(source: &str, mut index: usize) -> Option<(usize, usiz
     None
 }
 
+#[cfg(test)]
 fn word_at_position(source: &str, position: Position) -> Option<String> {
-    let offset = offset_at(source, position)?;
+    word_in_analysis(source, offset_at(source, position)?, &HostAnalysis::default())
+}
+
+fn word_in_analysis(source: &str, offset: usize, analysis: &HostAnalysis) -> Option<String> {
     let bytes = source.as_bytes();
-    let bounds =
-        class_list_context(source, position).and_then(|(_, range)| range).unwrap_or(0..bytes.len());
+    let bounds = analysis
+        .markup(source, offset)
+        .and_then(|region| region.unquoted.clone())
+        .unwrap_or(0..bytes.len());
     let mut start = offset.min(bytes.len());
     let mut end = start;
     while start > bounds.start
@@ -1349,6 +1498,7 @@ fn word_at_position(source: &str, position: Position) -> Option<String> {
     source.get(start..end).filter(|word| !word.is_empty()).map(str::to_owned)
 }
 
+#[cfg(test)]
 fn offset_at(source: &str, position: Position) -> Option<usize> {
     let mut line = 0_u32;
     let mut offset = 0_usize;
@@ -1434,6 +1584,90 @@ mod tests {
             class_list_for_document(&uri, broken, position_at(broken, offset)).as_deref(),
             Some("flex p-4")
         );
+    }
+
+    #[tokio::test]
+    async fn native_editor_queries_share_analysis_and_invalidate_it_on_edit() {
+        use tower_lsp::lsp_types::{CompletionParams, CompletionResponse};
+
+        let (service, socket) = LspService::new(Backend::new);
+        drop(socket);
+        let backend = service.inner();
+        let uri = Url::parse("untitled:app.tsx").unwrap();
+        let first = r#"const view = <div className="flex p-4" />;"#;
+        backend
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(
+                    uri.clone(),
+                    "typescriptreact".into(),
+                    1,
+                    first.into(),
+                ),
+            })
+            .await;
+        let position = |text: &str, needle: &str, end: usize| TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            position: position_at(text, (text.find(needle).unwrap() + end) as u32),
+        };
+        let completion = |text: &str, needle: &str, end: usize| CompletionParams {
+            text_document_position: position(text, needle, end),
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        };
+        let hover = |text: &str, needle: &str| HoverParams {
+            text_document_position_params: position(text, needle, 1),
+            work_done_progress_params: Default::default(),
+        };
+
+        let original = backend.lock_state().query_snapshot(&uri).unwrap();
+        assert!(original.analysis.parsed_js.get().unwrap().is_ok());
+        assert!(original.analysis.candidates.get().is_some());
+        assert!(backend.hover(hover(first, "p-4")).await.unwrap().is_some());
+        let Some(CompletionResponse::Array(items)) =
+            backend.completion(completion(first, "flex", 3)).await.unwrap()
+        else {
+            panic!("expected class completions")
+        };
+        assert!(items.iter().any(|item| item.label == "flex"), "{items:?}");
+        let after_query = backend.lock_state().query_snapshot(&uri).unwrap();
+        assert!(Arc::ptr_eq(&original.analysis, &after_query.analysis));
+
+        let broken = "const = ;\nconst view = <div className=\"grid p-8\" />;";
+        backend
+            .did_change(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier::new(uri.clone(), 2),
+                content_changes: vec![TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text: broken.into(),
+                }],
+            })
+            .await;
+        assert!(backend.hover(hover(broken, "p-8")).await.unwrap().is_some());
+        let next = backend.lock_state().query_snapshot(&uri).unwrap();
+        assert!(!Arc::ptr_eq(&original.analysis, &next.analysis));
+        assert!(next.analysis.parsed_js.get().unwrap().is_err());
+
+        backend
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+            })
+            .await;
+        assert!(backend.hover(hover(broken, "p-8")).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn cached_offsets_match_utf16_lookup_across_document_lines() {
+        for source in ["", "🚀a\r\nélan\n", "hello\nworld", "\n\n"] {
+            let analysis = super::HostAnalysis::default();
+            for line in 0..5 {
+                for character in 0..12 {
+                    let position = Position { line, character };
+                    assert_eq!(analysis.offset_at(source, position), offset_at(source, position));
+                }
+            }
+        }
     }
 
     #[test]
