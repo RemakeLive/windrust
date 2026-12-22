@@ -161,5 +161,10 @@ available on the compiler outside the protocol request set.
 For editors with Language Server Protocol support, the separate
 [`windrust-lsp` executable](./TROUBLESHOOTING.md#editor-completion-hover-and-diagnostics)
 speaks LSP over stdio. It provides document diagnostics, completion and hover.
+It uses client file-watch notifications where available. With documents open,
+one background poll checks unwatched configuration about once a second, including
+implicit roots, without making hover, completion or document edits wait for
+configuration I/O. A reload invalidates previews and completions for the
+changed compiler configuration.
 Send compiler protocol requests to `ProtocolSession` and LSP messages to
 `windrust-lsp`.

@@ -126,6 +126,72 @@ export default windrust({
   into the compiler config and import source files for discovery, or use the CLI
   for those stylesheet directives.
 
+## Serve CSS independently of Bun's HMR cache
+
+If script-only changes must be visible on the next browser refresh, the dev server
+can serve a file produced by [WindRust CLI watch](./CLI.md#watch) instead of
+linking the virtual utility stylesheet. Move `index.html`, `app.css`, and the
+browser code into `src/`. Keep the theme config outside `src/` so the CLI does
+not scan it as an authored stylesheet. To keep the custom spacing from the
+preceding example, create `windrust.config.css` in the project root:
+
+```css
+@theme { --spacing-card: 1.125rem; }
+```
+
+Run the watcher from the project root:
+
+```sh
+mkdir -p .windrust
+windrust watch --config windrust.config.css -o .windrust/dev.css src
+```
+
+Replace both stylesheet links in `src/index.html` with this absolute URL.
+The CLI processes `src/app.css` (including its `@apply` rules) and includes it
+in `dev.css`, so no separate `app.css` link is needed. The absolute URL keeps
+`dev.css` outside Bun's HTML asset bundle:
+
+```html
+<link rel="stylesheet" href="http://127.0.0.1:3000/windrust.dev.css">
+```
+
+Replace the root `server.ts` with this local development server. If you only
+used the WindRust plugin for the removed stylesheet links, remove it from
+`[serve.static].plugins` in `bunfig.toml`.
+
+```ts
+import homepage from "./src/index.html";
+
+Bun.serve({
+  hostname: "127.0.0.1",
+  port: 3000,
+  development: { hmr: true, console: true },
+  routes: {
+    "/": homepage,
+    "/windrust.dev.css": () => new Response(Bun.file("./.windrust/dev.css"), {
+      headers: {
+        "Content-Type": "text/css; charset=utf-8",
+        "Cache-Control": "no-store"
+      }
+    })
+  }
+});
+```
+
+After the first CSS build, keep the watcher running and start the server in
+another terminal:
+
+```sh
+bun --hot server.ts
+```
+
+Open `http://127.0.0.1:3000/`.
+The CLI watches the input files directly, so additions, edits and deletions
+affect the next stylesheet response independently of Bun's bundle. It scans the
+directory you pass, not the import graph: a file still present under `src/` can
+contribute classes after its import is removed. This setup is for local
+development and requires a browser refresh to see CSS changes.
+
 For a full application, see the [Bun and Preact gallery](https://github.com/RemakeLive/windrust/tree/main/examples/bun).
 The [adapter reference](./ADAPTERS.md) describes the build hooks. For direct compiler
 calls in a server route, use the [Node.js API](./NODE.md).
