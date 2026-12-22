@@ -183,21 +183,38 @@ impl BrowserSupportReport {
 /// Index 0 stores lower-bound constraints and index 1 stores inverted upper-bound constraints.
 /// Keeping each distinct unit in its own slot avoids letting an unrelated constraint mask
 /// same-unit ordering: lengths in different units are not compared by magnitude.
-pub type ContainerWidthOrder = [[u32; 32]; 2];
+pub type ContainerWidthOrder = [[u32; 51]; 2];
 
 /// Zero value for candidates without container-width constraints.
-pub const CONTAINER_WIDTH_ORDER_ZERO: ContainerWidthOrder = [[0; 32]; 2];
+pub const CONTAINER_WIDTH_ORDER_ZERO: ContainerWidthOrder = [[0; 51]; 2];
+
+fn serialize_container_width_order<S>(
+    order: &ContainerWidthOrder,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    [order[0].as_slice(), order[1].as_slice()].serialize(serializer)
+}
 
 /// A stable ordering key assigned before CSS serialization.
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct OrderKey {
     layer: u16,
     variant: u16,
     width_order: u64,
+    #[serde(serialize_with = "serialize_container_width_order")]
     container_width_order: ContainerWidthOrder,
     utility: u16,
     modifier: u16,
     tie_breaker: u64,
+}
+
+impl Default for OrderKey {
+    fn default() -> Self {
+        Self::new(0, 0, 0, 0)
+    }
 }
 
 impl OrderKey {
@@ -291,7 +308,7 @@ impl OrderKey {
 }
 
 /// Wide semantic ordering key used by vNext introspection and serializers.
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct RuleOrderKey {
     /// Cascade layer order.
     pub layer: u16,
@@ -300,6 +317,7 @@ pub struct RuleOrderKey {
     /// Responsive-width interval order.
     pub width_order: u64,
     /// Container-query width constraint order.
+    #[serde(serialize_with = "serialize_container_width_order")]
     pub container_width_order: ContainerWidthOrder,
     /// Utility order.
     pub utility_order: u32,
@@ -307,6 +325,12 @@ pub struct RuleOrderKey {
     pub modifier_order: u16,
     /// Stable candidate tie-breaker.
     pub candidate_tiebreaker: u64,
+}
+
+impl Default for RuleOrderKey {
+    fn default() -> Self {
+        Self::new(0, 0, 0, 0, 0)
+    }
 }
 
 impl RuleOrderKey {
@@ -1574,6 +1598,18 @@ mod tests {
             left.to_css(CssSerializationMode::Minified),
             ".flex{display:flex;}.p-4{padding:1rem;}"
         );
+    }
+
+    #[test]
+    fn container_order_serializes_as_two_flat_rows() {
+        let mut order = super::CONTAINER_WIDTH_ORDER_ZERO;
+        order[0][49] = 17;
+        order[1][50] = 23;
+        let json = serde_json::to_value(OrderKey::default().with_container_width_order(order))
+            .expect("order serializes");
+        assert_eq!(json["container_width_order"][0][49], 17);
+        assert_eq!(json["container_width_order"][1][50], 23);
+        assert_eq!(json["container_width_order"][0].as_array().unwrap().len(), 51);
     }
 
     #[test]

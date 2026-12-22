@@ -1599,7 +1599,7 @@ fn container_width_key(
 
 fn container_length_key(value: &str) -> (usize, u32) {
     let Some((magnitude, unit)) = split_length(value) else {
-        return (31, 1);
+        return (50, 1);
     };
     // Each recognized unit keeps its own slot (slots 0..=17 preserve the
     // relative order of the earlier unit families), so magnitudes are only
@@ -1639,9 +1639,27 @@ fn container_length_key(value: &str) -> (usize, u32) {
         "mm" => 28,
         "q" => 29,
         "vmin" => 30,
-        // Unsupported lengths are a conservative ordering group. Do not
-        // compare their numeric magnitudes as if they shared one CSS unit.
-        _ => return (31, 1),
+        "vmax" => 31,
+        "vb" => 32,
+        "vi" => 33,
+        "svb" => 34,
+        "svi" => 35,
+        "svmin" => 36,
+        "svmax" => 37,
+        "lvb" => 38,
+        "lvi" => 39,
+        "lvmin" => 40,
+        "lvmax" => 41,
+        "dvb" => 42,
+        "dvi" => 43,
+        "dvmin" => 44,
+        "dvmax" => 45,
+        "rcap" => 46,
+        "rch" => 47,
+        "rex" => 48,
+        "ric" => 49,
+        // Unsupported lengths are grouped without magnitude comparisons.
+        _ => return (50, 1),
     };
     (unit_rank, ordered_float_bits(magnitude) >> 4)
 }
@@ -1746,7 +1764,7 @@ mod tests {
         assert_ne!(super::container_length_key("10vh").0, super::container_length_key("10dvh").0);
         assert_ne!(super::container_length_key("10ch").0, super::container_length_key("2pt").0);
         // Unparseable lengths keep the dedicated last slot.
-        assert_eq!(super::container_length_key("var(--w)").0, 31);
+        assert_eq!(super::container_length_key("var(--w)").0, 50);
         // Equal spellings of one length tie; ordinary distinct lengths remain ordered.
         assert_eq!(super::container_length_key("100px"), super::container_length_key("1e2px"));
         assert!(super::container_length_key("100px") < super::container_length_key("101px"));
@@ -1762,6 +1780,62 @@ mod tests {
         // Different units are not magnitude-compared: the vw slot is empty for
         // the svw candidate, so it sorts first regardless of magnitude.
         assert!(ordering("cq-[999svw]:p-4") < ordering("cq-[1vw]:p-4"));
+    }
+
+    #[test]
+    fn additional_units_keep_same_unit_min_and_max_ordering() {
+        let theme = Theme::default();
+        let ordering = |raw: &str| {
+            let candidate = parse(raw).expect("container candidate is valid");
+            container_width_constraint_ordering(&candidate, &theme)
+        };
+        // Every additional length unit keeps
+        // same-unit ordering for minima (ascending) and maxima (descending).
+        for unit in [
+            "vmax", "vb", "vi", "svb", "svi", "svmin", "svmax", "lvb", "lvi", "lvmin", "lvmax",
+            "dvb", "dvi", "dvmin", "dvmax", "rcap", "rch", "rex", "ric",
+        ] {
+            assert!(
+                ordering(&format!("cq-[500{unit}]:p-4")) < ordering(&format!("cq-[600{unit}]:p-4")),
+                "minima in {unit} must order by magnitude"
+            );
+            assert!(
+                ordering(&format!("@max-[600{unit}]:p-4"))
+                    < ordering(&format!("@max-[500{unit}]:p-4")),
+                "maxima in {unit} must order by descending magnitude"
+            );
+            // Equal spellings tie; close distinct lengths stay ordered.
+            assert_eq!(
+                super::container_length_key(&format!("1e2{unit}")),
+                super::container_length_key(&format!("100{unit}"))
+            );
+            assert!(
+                super::container_length_key(&format!("100{unit}"))
+                    < super::container_length_key(&format!("101{unit}"))
+            );
+        }
+        // The fallback group and existing units keep their previous keys.
+        assert_eq!(super::container_length_key("var(--w)"), (50, 1));
+        assert_eq!(super::container_length_key("100px").0, 0);
+        assert_eq!(super::container_length_key("100vmin").0, 30);
+    }
+
+    #[test]
+    fn additional_units_have_independent_stacked_slots() {
+        let theme = Theme::default();
+        let ordering = |raw: &str| {
+            let candidate = parse(raw).expect("container candidate is valid");
+            container_width_constraint_ordering(&candidate, &theme)
+        };
+        assert!(ordering("cq-[999svmax]:p-4") < ordering("cq-[1vmax]:p-4"));
+        assert!(ordering("@max-[999vmax]:p-4") > ordering("@max-[1svmax]:p-4"));
+        let stacked = ordering("cq-[10vmax]:cq-[20svmax]:p-4");
+        let first = super::container_length_key("10vmax").0;
+        let second = super::container_length_key("20svmax").0;
+        assert_ne!(first, second);
+        assert_ne!(stacked[0][first], 0);
+        assert_ne!(stacked[0][second], 0);
+        assert_ne!(ordering("cq-[10vmax]:p-4"), stacked);
     }
 
     #[test]
