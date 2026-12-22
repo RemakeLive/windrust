@@ -10,6 +10,10 @@ inputs:
   binary:
     description: Exact generated native binary filename
     required: true
+outputs:
+  artifact-id:
+    description: ID of the uploaded binding after native and packed Node checks pass
+    value: ${{ steps.upload.outputs.artifact-id }}
 runs:
   using: composite
   steps:
@@ -50,21 +54,22 @@ runs:
     - name: Build Node adapter
       shell: bash
       run: npm run build --workspace=@windrust/node
-    - name: Build Vite adapter
-      shell: bash
-      run: npm run build --workspace=@windrust/vite
     - name: Run native adapter smoke tests
       shell: bash
       run: npm run test:native --workspace=@windrust/node
     - name: Verify packed native artifacts
       shell: bash
       run: npm run smoke:packed-node -- --built-native
-    - name: Verify Vite production build
-      shell: bash
-      run: npm run smoke:vite
-    - name: Upload native release artifact
+    - name: Upload validated native binding
+      id: upload
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: windrust-native-${{ inputs.target }}
         path: packages/windrust-napi/${{ inputs.binary }}
         if-no-files-found: error
+    - name: Build Vite adapter
+      shell: bash
+      run: npm run build --workspace=@windrust/vite
+    - name: Verify Vite production build
+      shell: bash
+      run: npm run smoke:vite

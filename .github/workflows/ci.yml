@@ -335,6 +335,9 @@ jobs:
   bun:
     name: Bun bundler and fullstack integration
     needs: [release-tag, native-linux]
+    # A Vite failure still fails its own job and blocks release assembly, but
+    # Bun can run independently once the Linux binding is validated and uploaded.
+    if: ${{ !cancelled() && needs.release-tag.result == 'success' && needs.native-linux.outputs.artifact-id != '' }}
     timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
@@ -415,10 +418,13 @@ jobs:
     needs: release-tag
     timeout-minutes: 45
     runs-on: ubuntu-latest
+    outputs:
+      artifact-id: ${{ steps.binding.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/forge
       - uses: ./.github/actions/native-smoke
+        id: binding
         with:
           target: x86_64-unknown-linux-gnu
           node-arch: x64

@@ -20,22 +20,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Prepare Apple Silicon and Rosetta
+      - name: Verify Apple Silicon build environment
         shell: bash
         run: |
           test "$(uname -m)" = arm64
-          arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
           sw_vers
           xcodebuild -version
       - uses: ./.github/actions/forge
+        id: forge
         with:
           target: x86_64-apple-darwin
-      - uses: ./.github/actions/native-smoke
+      - name: Build and smoke-test ARM64
+        uses: ./.github/actions/native-smoke
         with:
           target: aarch64-apple-darwin
           node-arch: arm64
           binary: windrust-napi.darwin-arm64.node
-      - uses: ./.github/actions/native-smoke
+      # Run Intel checks after an ARM64-specific failure, without masking it.
+      - name: Enable Rosetta for Intel Node
+        id: rosetta
+        if: ${{ !cancelled() && steps.forge.outcome == 'success' }}
+        shell: bash
+        run: |
+          arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
+          arch -x86_64 /usr/bin/true
+      - name: Build and smoke-test x64
+        if: ${{ !cancelled() && steps.rosetta.outcome == 'success' }}
+        uses: ./.github/actions/native-smoke
         with:
           target: x86_64-apple-darwin
           node-arch: x64
