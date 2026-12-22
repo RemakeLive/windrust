@@ -301,12 +301,17 @@ fn extract_source(
                 while skipped.peek().is_some_and(|word| word.end <= start) {
                     skipped.next();
                 }
-                // "${...}" isn't an interpolation in a quoted HTML/Astro value.
-                // It isn't a utility either: ignore scanner fragments of such a
-                // word, but keep a complete bracketed literal containing it.
-                if skipped.peek().is_some_and(|word| word.start < end)
-                    && !token.raw().contains("${")
-                {
+                let mut fragment = false;
+                while let Some(word) = skipped.peek().filter(|word| word.start < end) {
+                    // A standalone bracketed class may contain literal dollar
+                    // text, but it must cover the whole skipped class word.
+                    if start > word.start || end < word.end {
+                        fragment = true;
+                        break;
+                    }
+                    skipped.next();
+                }
+                if fragment {
                     continue;
                 }
             }
@@ -355,7 +360,11 @@ fn collect_helpers<'a>(
 fn interpolation_like_words(source: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     let bytes = source.as_bytes();
     let mut cursor = 0;
-    let mut markers = source.match_indices("${").map(|(offset, _)| offset).peekable();
+    let mut markers = source.match_indices("${").map(|(offset, _)| offset);
+    // After a delimiter scan reaches EOF, later attempts of that kind
+    // cannot succeed. Cache that fact so recovery does not re-scan the tail.
+    let mut missing_quote_closer = [false; 3];
+    let mut missing_comment_closer = false;
     // HTML splits class tokens on ASCII whitespace only.
     let is_whitespace = |byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c);
     std::iter::from_fn(move || {
@@ -364,12 +373,15 @@ fn interpolation_like_words(source: &str) -> impl Iterator<Item = Range<usize>> 
             .iter()
             .rposition(|&byte| is_whitespace(byte))
             .map_or(cursor, |space| cursor + space + 1);
-        // Treat a new marker as a recovery boundary. In quoted markup these are
-        // literal characters, not executable nested interpolations; one malformed
-        // word must not consume later classes or prevent recovery at the next marker.
-        let limit = markers.peek().copied().unwrap_or(bytes.len());
-        let marker_end =
-            braced_expression_end(&bytes[..limit], marker + 1).map_or(marker + 2, |end| end + 1);
+        // Recover at the next unquoted marker rather than consuming an
+        // unrelated class after an unmatched opener. A quoted marker is
+        // data inside the current word, not a recovery boundary.
+        let marker_end = braced_end(
+            bytes,
+            marker + 1,
+            Some((&mut missing_quote_closer, &mut missing_comment_closer)),
+        )
+        .map_or(marker + 2, |end| end + 1);
         let end = skip_while(bytes, marker_end, |byte| !is_whitespace(byte));
         cursor = end;
         Some(start..end)
@@ -460,6 +472,7 @@ fn template_regions(
             byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'-' | b':' | b'.')
         });
         let name = &bytes[start..end];
+        #[cfg(feature = "script-extraction")]
         let is_script = name.eq_ignore_ascii_case(b"script");
         let (tag_end, self_closing, script) =
             read_attributes(source, end, closing, framework, &mut regions);
@@ -747,15 +760,51 @@ fn js_comment_end(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 fn braced_expression_end(bytes: &[u8], open: usize) -> Option<usize> {
+    braced_end(bytes, open, None)
+}
+
+fn braced_end(
+    bytes: &[u8],
+    open: usize,
+    mut recovery: Option<(&mut [bool; 3], &mut bool)>,
+) -> Option<usize> {
     let mut depth = 1_u32;
     let mut cursor = open + 1;
     while let Some(&byte) = bytes.get(cursor) {
+        let block_comment = bytes.get(cursor..cursor + 2) == Some(b"/*");
+        if block_comment && recovery.as_ref().is_some_and(|(_, missing)| **missing) {
+            return None;
+        }
         if let Some(end) = js_comment_end(bytes, cursor) {
+            if block_comment && end == bytes.len() {
+                if let Some((_, missing)) = &mut recovery {
+                    **missing = true;
+                }
+            }
             cursor = end;
             continue;
         }
         match byte {
-            quote @ (b'\'' | b'"' | b'`') => cursor = quoted_end(bytes, cursor + 1, quote)?,
+            quote @ (b'\'' | b'"' | b'`') => {
+                if let Some((missing, _)) = &mut recovery {
+                    let index = match quote {
+                        b'\'' => 0,
+                        b'"' => 1,
+                        _ => 2,
+                    };
+                    if missing[index] {
+                        return None;
+                    }
+                    let end = quoted_end(bytes, cursor + 1, quote);
+                    missing[index] = end.is_none();
+                    cursor = end?;
+                } else {
+                    cursor = quoted_end(bytes, cursor + 1, quote)?;
+                }
+            }
+            b'$' if recovery.is_some() && bytes.get(cursor + 1) == Some(&b'{') => {
+                return None;
+            }
             b'{' => depth += 1,
             b'}' => {
                 depth -= 1;
@@ -1014,9 +1063,29 @@ mod tests {
     }
 
     #[test]
+    fn markers_inside_quoted_arguments_do_not_expose_classes() {
+        for source in [
+            r#"<div class="flex ${pick('${x}', 'hidden')} grid">"#,
+            r#"<div class="flex ${pick(`content-['${x}']`)} grid">"#,
+        ] {
+            assert_eq!(raws(source), ["flex", "grid"], "{source}");
+            let candidates = extract_for_framework(source, Framework::Astro).unwrap();
+            assert_eq!(
+                candidates.iter().map(|item| item.raw()).collect::<Vec<_>>(),
+                ["flex", "grid"]
+            );
+        }
+    }
+
+    #[test]
     fn malformed_literal_marker_recovers_at_next_marker() {
-        let source = r#"<div class="flex ${unmatched grid ${p-6 + p-8} p-4" />"#;
-        assert_eq!(raws(source), ["flex", "grid", "p-4"]);
+        for source in [
+            r#"<div class="flex ${unmatched grid ${p-6 + p-8} p-4" />"#,
+            r#"<div class="flex ${'unmatched grid ${p-6 + p-8} p-4" />"#,
+            r#"<div class="flex ${/*unmatched grid ${p-6 + p-8} p-4" />"#,
+        ] {
+            assert_eq!(raws(source), ["flex", "grid", "p-4"], "{source}");
+        }
     }
 
     #[test]
