@@ -159,7 +159,13 @@ fn divide_uses_axis_specific_widths_and_preserves_explicit_colors() {
     let registry = UtilityRegistry::default();
     let theme = Theme::default();
 
-    for raw in ["divide-[2px]", "divide-[-2px]", "divide-[thick]", "divide-[calc(2px_+_1px)]"] {
+    for raw in [
+        "divide-[2px]",
+        "divide-[_2px_]",
+        "divide-[-2px]",
+        "divide-[thick]",
+        "divide-[calc(2px_+_1px)]",
+    ] {
         let candidate = parse(raw).expect("valid candidate");
         let error = resolve(&candidate, &theme, &registry).expect_err("not a divider color");
         assert_eq!(error.kind(), super::UtilityErrorKind::InvalidValue, "{raw}");
@@ -169,6 +175,7 @@ fn divide_uses_axis_specific_widths_and_preserves_explicit_colors() {
         ("divide-[red]", "border-color", "red"),
         ("divide-[var(--divider)]", "border-color", "var(--divider)"),
         ("divide-(--divider)", "border-color", "var(--divider)"),
+        ("divide-[_var(--divider)_]", "border-color", " var(--divider) "),
         ("divide-[color:var(--divider)]", "border-color", "var(--divider)"),
         ("divide-(color:--divider)", "border-color", "var(--divider)"),
         ("divide-dashed", "border-style", "dashed"),

@@ -17,20 +17,20 @@ use super::values::{
     border_side_declarations, border_style_value, border_value_is_width, border_width_value,
     box_shadow_color_value, calc_multiplicable, color_modifier, color_value,
     custom_property_reference, declaration_with_dependencies, directional_radius_value,
-    drop_shadow_function_value, ensure_no_modifier, escape_class_selector, filter_composition,
-    filter_function_value, finite_number, gap_declarations, gradient_context_declarations,
-    gradient_image_value, gradient_stop_position, grid_columns_value,
-    has_explicit_object_position_value, inset_shadow_layers, is_background_image_value,
-    is_blend_mode, is_css_function_value, is_css_wide_keyword, is_none_shadow,
-    is_reverting_keyword, legacy_logical_radius_key, mask_value_pairs, named_choice,
-    namespace_has_theme_defaults, negate_if, radius_declarations, radius_value, raw_value,
-    required_value, resolve_namespace_value, resolved_value_for_namespace, ring_composition,
-    ring_declarations, ring_value_is_width, ring_width_value, safe_arbitrary,
+    divide_color_is_width, drop_shadow_function_value, ensure_no_modifier, escape_class_selector,
+    filter_composition, filter_function_value, finite_number, gap_declarations,
+    gradient_context_declarations, gradient_image_value, gradient_stop_position,
+    grid_columns_value, has_explicit_object_position_value, inset_shadow_layers,
+    is_background_image_value, is_blend_mode, is_css_function_value, is_css_wide_keyword,
+    is_none_shadow, is_reverting_keyword, legacy_logical_radius_key, mask_value_pairs,
+    named_choice, namespace_has_theme_defaults, negate_if, radius_declarations, radius_value,
+    raw_value, required_value, resolve_namespace_value, resolved_value_for_namespace,
+    ring_composition, ring_declarations, ring_value_is_width, ring_width_value, safe_arbitrary,
     safe_arbitrary_with_raw_error, safe_property, shadow_color_custom_properties, shadow_modifier,
     shadow_value, shadow_value_in_namespace, size_value, spacing_declarations, spacing_value,
     static_theme_value, transform_component_values, transform_composition,
-    transform_operation_value, untyped_divide_value_is_width, valid_container_name,
-    valid_perspective_value, validate_typed_value, validated_theme_value,
+    transform_operation_value, valid_container_name, valid_perspective_value, validate_typed_value,
+    validated_theme_value,
 };
 
 /// The category of a utility resolution error.
@@ -1143,16 +1143,16 @@ pub fn resolve(
                     vec![CssDeclaration::new("border-color", color).with_important(important)]
                 }
             } else {
+                let color = color_value(value, theme, family, ColorKind::Border)?;
                 // Widths are axis-specific (divide-x / divide-y); they cannot
                 // be rendered as a border color.
-                if untyped_divide_value_is_width(value) {
+                if matches!(value, ValueAst::Arbitrary { .. }) && divide_color_is_width(&color) {
                     return Err(UtilityError::new(
                         UtilityErrorKind::InvalidValue,
                         family,
                         Some(value.content()),
                     ));
                 }
-                let color = color_value(value, theme, family, ColorKind::Border)?;
                 resolved_value = Some(ResolvedValue::Color(color.clone()));
                 let color = if let Some(modifier) = utility.modifier() {
                     let (css_modifier, typed_modifier) = color_modifier(modifier, family)?;
