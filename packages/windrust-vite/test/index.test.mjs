@@ -709,3 +709,60 @@ function diagnosticPlugin(command) {
   };
   return { plugin, context, warnings, builds: () => builds };
 }
+
+test("does not reprocess generated virtual CSS as an authored stylesheet", async () => {
+  class FakeNativeCompiler {
+    build() {
+      return { css: ".p-4{padding:1rem}", diagnostics: [], stats: {
+        sourcesScanned: 0, bytesScanned: 0, candidatesFound: 0, uniqueCandidates: 0,
+        candidatesParsed: 0, cacheHits: 0, rulesGenerated: 0, rulesRemoved: 0
+      }};
+    }
+    transformStylesheet() {
+      assert.fail("generated CSS must not pass through the stylesheet compiler");
+    }
+  }
+
+  for (const virtualModuleId of [undefined, "virtual:app.css"]) {
+    const plugin = windrust({ native: FakeNativeCompiler, virtualModuleId });
+    const id = plugin.resolveId(virtualModuleId ?? "virtual:utilitycss.css");
+    assert.ok(id);
+    const css = plugin.load(id);
+    assert.equal(css, ".p-4{padding:1rem}");
+    assert.equal(await plugin.transform(css, id), null);
+  }
+});
+
+test("does not let query submodules overwrite authored class candidates", async () => {
+  const sourceById = new Map();
+  let stylesheetCalls = 0;
+  class FakeNativeCompiler {
+    updateSource(id, content) {
+      sourceById.set(id, content);
+    }
+    transformStylesheet(_id, content) {
+      stylesheetCalls++;
+      return { css: content, diagnostics: [] };
+    }
+  }
+  const plugin = windrust({ native: FakeNativeCompiler });
+  const authored = '<div class="p-4"></div>';
+  for (const [file, suffix] of [
+    ["src/App.svelte", "?svelte&type=script"],
+    ["src/App.vue", "?vue&type=template"],
+    ["src/index.html", "?raw"],
+    ["src/demo.tsx", "?inline"],
+    ["src/code.ts", "?url"],
+    ["src/source.jsx", "#generated"]
+  ]) {
+    await plugin.transform(authored, file);
+    assert.equal(await plugin.transform('<div class="m-8"></div>', file + suffix), null);
+    assert.equal(sourceById.get(file), authored);
+  }
+  await plugin.transform(authored, "src/not-imported.html?raw");
+  assert.equal(sourceById.has("src/not-imported.html"), false);
+  assert.equal(await plugin.transform(".a {}", "src/app.css?raw"), null);
+  assert.equal(await plugin.transform(".a {}", "src/app.css?url&import"), null);
+  assert.deepEqual(await plugin.transform(".a {}", "src/app.css?direct"), { code: ".a {}", map: null });
+  assert.equal(stylesheetCalls, 1);
+});

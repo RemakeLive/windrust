@@ -220,7 +220,17 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
     },
     async transform(this: VitePluginContext, code: string, id: string): Promise<ViteTransformResult | null> {
       const normalizedId = normalizeModuleId(id);
+      // Virtual output is already compiled. Query/fragment variants can contain
+      // generated code, not the source associated with this normalized path.
+      if (normalizedId.startsWith("\0")) {
+        return null;
+      }
       if (isCss(normalizedId)) {
+        // These imports return an asset URL or raw text, not a stylesheet.
+        // Keep Vite's real stylesheet views (for example ?direct and ?inline).
+        if (/[?&](?:raw|url)(?:[=&]|$)/.test(id.split("#", 1)[0] ?? "")) {
+          return null;
+        }
         const result: StylesheetResult = activeCompiler().transformStylesheet(normalizedId, code, normalizedId);
         const { errors, warnings } = formatDiagnostics(result.diagnostics);
         for (const warning of warnings) {
@@ -231,8 +241,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
         }
         return { code: result.css, map: null };
       }
-      // Vue submodules contain compiled JavaScript and share the SFC's normalized ID.
-      if (shouldInclude(normalizedId) && !(/\.vue$/i.test(normalizedId) && /[?#]/.test(id))) {
+      if (!/[?#]/.test(id) && shouldInclude(normalizedId)) {
         updateSource(normalizedId, code);
         if (serving) {
           buildCss(this);
