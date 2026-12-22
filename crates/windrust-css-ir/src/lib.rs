@@ -1274,6 +1274,7 @@ fn scan_css_value(mut value: &str) -> CssValueFeatureScan {
     let mut scan = CssValueFeatureScan::default();
     let mut depth = 0_usize;
     let mut outer_math = None;
+    let mut env_name_depth = None;
 
     // A parser skips the body of a block on its next read. Restart immediately
     // after each opening token instead. Each byte is consumed once, regardless
@@ -1313,8 +1314,10 @@ fn scan_css_value(mut value: &str) -> CssValueFeatureScan {
                 }
                 Token::Ident(ident) => {
                     scan.calc_keywords |= outer_math.is_some()
+                        && env_name_depth.is_none()
                         && matches!(ident.as_ref(), "infinity" | "-infinity" | "pi" | "e" | "nan");
                 }
+                Token::Comma if env_name_depth == Some(depth) => env_name_depth = None,
                 Token::Function(_)
                 | Token::ParenthesisBlock
                 | Token::SquareBracketBlock
@@ -1328,6 +1331,9 @@ fn scan_css_value(mut value: &str) -> CssValueFeatureScan {
                             "backdrop-filter" => {
                                 scan.functions[3] = Some(CssFeature::BackdropFilter)
                             }
+                            // The name and optional indices precede the first comma.
+                            // The fallback after it can supply part of the math expression.
+                            "env" if env_name_depth.is_none() => env_name_depth = Some(depth),
                             "calc" | "min" | "max" | "clamp" | "round" | "mod" | "rem" | "sin"
                             | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "pow"
                             | "sqrt" | "hypot" | "log" | "exp" | "abs" | "sign"
@@ -1342,6 +1348,9 @@ fn scan_css_value(mut value: &str) -> CssValueFeatureScan {
                     break;
                 }
                 Token::CloseParenthesis | Token::CloseSquareBracket | Token::CloseCurlyBracket => {
+                    if env_name_depth == Some(depth) {
+                        env_name_depth = None;
+                    }
                     if outer_math == Some(depth) {
                         outer_math = None;
                     }
@@ -1907,6 +1916,29 @@ mod tests {
         }
         for value in ["pow(2, 3) pi", "not-a-math-function(pi)", "var(--name, e)"] {
             assert!(CssDeclaration::new("width", value).required_features().is_empty(), "{value}");
+        }
+    }
+
+    #[test]
+    fn environment_variable_names_are_not_math_constants() {
+        for value in [
+            "round(env(e, 10px), 1px)",
+            "calc(1px + env(pi 0 1))",
+            "min(env(e, env(pi, 1px)), env(nan, 2px))",
+        ] {
+            assert!(CssDeclaration::new("width", value).required_features().is_empty(), "{value}");
+        }
+        for value in [
+            "round(env(e, 1px * pi), 1px)",
+            "calc(env(nan) * e)",
+            "round(env(pi, env(e, calc(1px * e))), 1px)",
+            "env(e, round(1px * pi, 1px))",
+        ] {
+            assert_eq!(
+                CssDeclaration::new("width", value).required_features(),
+                vec![CssFeature::CalcKeywords],
+                "{value}",
+            );
         }
     }
 
