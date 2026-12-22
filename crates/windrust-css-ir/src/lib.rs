@@ -950,11 +950,12 @@ fn split_selector_list(selector: &str) -> Vec<&str> {
 fn document_prefix(selector: &str) -> Option<usize> {
     [":root", "html", "body"].into_iter().find_map(|prefix| {
         let head = selector.get(..prefix.len())?;
-        let delimiter = selector[prefix.len()..].chars().next();
+        let after = &selector[prefix.len()..];
         (head.eq_ignore_ascii_case(prefix)
-            && delimiter.is_none_or(|c| {
-                is_css_whitespace(c) || matches!(c, '.' | '#' | '[' | ':' | '>' | '+' | '~')
-            }))
+            && (after.starts_with("/*")
+                || after.chars().next().is_none_or(|c| {
+                    is_css_whitespace(c) || matches!(c, '.' | '#' | '[' | ':' | '>' | '+' | '~')
+                })))
         .then_some(prefix.len())
     })
 }
@@ -2054,6 +2055,7 @@ mod scope_tests {
     fn chained_document_selectors_keep_all_compound_conditions() {
         for (selector, expected) in [
             ("html body.dark .x", ".scope.dark .x"),
+            ("html/**/.dark body/**/.class .x", ".scope/**/.dark/**/.class .x"),
             ("HTML.night>BoDy.dark > .x", ".scope.night.dark > .x"),
             ("html > body .x", ".scope .x"),
             ("html>body", ".scope"),

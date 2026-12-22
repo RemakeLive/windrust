@@ -2352,44 +2352,51 @@ fn authored_keyframes(nodes: &[Node]) -> std::collections::BTreeSet<String> {
 // A conditional definition must win when its condition matches, but omitting the
 // fallback altogether would leave users outside that condition without an animation.
 // Place affected global fallbacks before the first block, after leading directives.
-fn place_conditional_keyframe_fallbacks(document: &mut [Node]) {
-    fn collect(nodes: &[Node], conditional: bool, names: &mut std::collections::BTreeSet<String>) {
-        for node in nodes {
-            let Node::Block { prelude, body, .. } = node else { continue };
-            let Some(prelude) = prelude.trim_start().strip_prefix('@') else { continue };
-            let rule = keyframes_rule_name(prelude);
-            if conditional && rule.eq_ignore_ascii_case("keyframes") {
-                if let Some((name, _)) = keyframes_animation_name(&prelude[rule.len()..]) {
-                    names.insert(name);
+fn place_conditional_keyframe_fallbacks(
+    document: &mut [Node],
+) -> std::collections::BTreeSet<String> {
+    let local_names = authored_keyframes(document);
+    let mut nested_names = std::collections::BTreeSet::new();
+    let mut first_block = None;
+    for (index, node) in document.iter_mut().enumerate() {
+        let Node::Block { prelude, body, .. } = node else { continue };
+        first_block.get_or_insert(index);
+        let name = keyframes_rule_name(prelude);
+        if (name.eq_ignore_ascii_case("media") || name.eq_ignore_ascii_case("supports"))
+            && prelude.starts_with('@')
+        {
+            if let Body::Nodes(children) = body {
+                let mut names = place_conditional_keyframe_fallbacks(children);
+                if names.len() > nested_names.len() {
+                    std::mem::swap(&mut nested_names, &mut names);
                 }
-            } else if rule.eq_ignore_ascii_case("media") || rule.eq_ignore_ascii_case("supports") {
-                if let Body::Nodes(children) = body {
-                    collect(children, true, names);
-                }
+                nested_names.extend(names);
             }
         }
     }
-
-    let mut names = std::collections::BTreeSet::new();
-    collect(document, false, &mut names);
-    if names.is_empty() {
-        return;
-    }
-    let mut fallbacks = std::collections::BTreeMap::new();
-    for node in document.iter_mut() {
-        let Node::Block { generated, .. } = node else { continue };
-        for rule in generated.extract_if(.., |rule| {
-            rule.at_rule_name() == Some("keyframes")
-                && rule.prelude().is_some_and(|name| names.contains(name))
-        }) {
-            fallbacks.entry(rule.prelude().unwrap_or_default().to_owned()).or_insert(rule);
+    if !nested_names.is_empty() || !local_names.is_empty() {
+        let mut fallbacks = std::collections::BTreeMap::new();
+        for node in document.iter_mut() {
+            let Node::Block { generated, .. } = node else { continue };
+            for rule in generated.extract_if(.., |rule| {
+                rule.at_rule_name() == Some("keyframes")
+                    && rule.prelude().is_some_and(|name| {
+                        local_names.contains(name) || nested_names.contains(name)
+                    })
+            }) {
+                if let Some(name) = rule.prelude().filter(|name| !local_names.contains(*name)) {
+                    fallbacks.entry(name.to_owned()).or_insert(rule);
+                }
+            }
+        }
+        if let Some(Node::Block { generated, .. }) =
+            first_block.and_then(|index| document.get_mut(index))
+        {
+            generated.extend(fallbacks.into_values());
         }
     }
-    if let Some(Node::Block { generated, .. }) =
-        document.iter_mut().find(|node| matches!(node, Node::Block { .. }))
-    {
-        generated.extend(fallbacks.into_values());
-    }
+    nested_names.extend(local_names);
+    nested_names
 }
 
 struct CssSerializationContext {
@@ -3345,6 +3352,21 @@ mod tests {
             let media = css.find("@media").expect("preserved condition");
             assert!(keyframes[0] < media && media < keyframes[1], "{css}");
             assert!(css[keyframes[1]..].contains("opacity:0;"), "{css}");
+        }
+    }
+
+    #[test]
+    fn conditional_apply_keeps_only_the_authored_keyframes_in_the_same_group() {
+        for source in [
+            "@media (min-width: 40rem) { @keyframes spin { to { opacity: 0; } } .loader { @apply animate-spin; } }",
+            "@supports (display: grid) { .loader { @apply animate-spin; } @keyframes spin { to { opacity: 0; } } }",
+        ] {
+            let output = transform(source);
+            assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+            let css = output.css();
+            assert_eq!(css.matches("@keyframes spin").count(), 1, "{css}");
+            assert!(css.contains("opacity:0;"), "{css}");
+            assert!(css.contains("animation:"), "{css}");
         }
     }
 
