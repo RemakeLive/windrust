@@ -88,6 +88,29 @@ fn build_command_uses_swc_for_tsx_helpers() {
 }
 
 #[test]
+fn builds_do_not_turn_unknown_star_variants_into_unconditional_utilities() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        ("input.html", r#"<div class="*:p-4 flex"></div>"#),
+        ("input.vue", r#"<template><div class="*:p-4 flex"></div></template>"#),
+        ("input.tsx", r#"const card = <div className="*:p-4 flex" />;"#),
+    ] {
+        let input = root.path().join(name);
+        std::fs::write(&input, source).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_windrust"))
+            .args(["build", "--minify", "--stats"])
+            .arg(input)
+            .output()
+            .expect("CLI binary should start");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{name}: the unknown variant must produce a diagnostic");
+        assert!(output.stdout.is_empty(), "{name}: a failed build must not write CSS");
+        assert!(stderr.contains("unknown variant `*` [variant.unknown]"), "{name}: {stderr}");
+        assert!(stderr.contains("rules_generated=1 "), "{name}: only flex may resolve: {stderr}");
+    }
+}
+
+#[test]
 fn root_and_subcommand_help_exit_successfully_on_stdout() {
     let cases: &[(&[&str], &str)] = &[
         (&["-h"], "Usage: windrust"),
