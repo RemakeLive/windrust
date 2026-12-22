@@ -869,12 +869,11 @@ fn selector_top_level(selector: &str) -> impl Iterator<Item = (usize, char)> + '
                         }
                         chars.next();
                     }
-                    if chars.peek().is_some_and(|(_, next)| is_css_whitespace(*next)) {
-                        if chars.next().is_some_and(|(_, next)| next == '\r')
-                            && chars.peek().is_some_and(|(_, next)| *next == '\n')
-                        {
-                            chars.next();
-                        }
+                    if chars.peek().is_some_and(|(_, next)| is_css_whitespace(*next))
+                        && chars.next().is_some_and(|(_, next)| next == '\r')
+                        && chars.peek().is_some_and(|(_, next)| *next == '\n')
+                    {
+                        chars.next();
                     }
                 } else {
                     chars.next();
