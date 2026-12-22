@@ -98,7 +98,7 @@ pub fn scan_checked(source: &str) -> Result<Vec<CandidateToken<'_>>, SourceSizeE
             .chars()
             .next()
             .expect("cursor always points at a valid UTF-8 boundary");
-        if is_candidate_start(character) {
+        if is_candidate_start(character) || source[cursor..].starts_with("*:") {
             let end = scan_candidate_end(source, cursor);
             let raw = &source[cursor..end];
             if raw.chars().any(char::is_alphanumeric)
@@ -180,6 +180,7 @@ fn scan_candidate_end(source: &str, start: usize) -> usize {
                 '(' => parentheses = parentheses.saturating_add(1),
                 ')' => parentheses = parentheses.saturating_sub(1),
                 ']' if parentheses == 0 => bracket_depth = bracket_depth.saturating_sub(1),
+                '\'' if embedded_apostrophe(source, cursor) => {}
                 '\'' | '"' => quote = Some(character),
                 _ => {}
             }
@@ -200,6 +201,13 @@ fn scan_candidate_end(source: &str, start: usize) -> usize {
     cursor
 }
 
+// Treat an apostrophe inside a word as content for candidate boundaries; the
+// CSS/value validator still decides whether the complete candidate is valid.
+fn embedded_apostrophe(input: &str, index: usize) -> bool {
+    input[..index].chars().next_back().is_some_and(char::is_alphanumeric)
+        && input[index + 1..].chars().next().is_some_and(char::is_alphanumeric)
+}
+
 fn is_candidate_start(character: char) -> bool {
     character.is_alphanumeric() || matches!(character, '!' | '-' | '_' | '[' | '@')
 }
@@ -217,6 +225,26 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{scan_checked, ExtractionMode};
+
+    #[test]
+    fn preserves_unsupported_star_variants_and_following_candidates() {
+        let raw: Vec<_> = scan_checked("*:p-4 hover:p-2 *")
+            .unwrap()
+            .into_iter()
+            .map(|token| token.raw())
+            .collect();
+        assert_eq!(raw, ["*:p-4", "hover:p-2"]);
+    }
+
+    #[test]
+    fn embedded_apostrophes_do_not_swallow_the_rest_of_the_source() {
+        for input in ["content-[don't]", "bg-[url(john's.jpg)]", "content-['inside ] brackets']"] {
+            let source = format!("{input} p-4");
+            let raw: Vec<_> =
+                scan_checked(&source).unwrap().into_iter().map(|token| token.raw()).collect();
+            assert_eq!(raw, [input, "p-4"]);
+        }
+    }
 
     #[test]
     fn extraction_modes_have_stable_wire_names() {

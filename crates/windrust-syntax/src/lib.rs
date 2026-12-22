@@ -1267,6 +1267,12 @@ fn matching_parenthesis(input: &str, open: usize) -> Result<usize, ParseError> {
     Err(ParseError::new(ParseErrorKind::UnterminatedArbitraryValue, open))
 }
 
+// The apostrophe in an unquoted word should not hide structural delimiters.
+fn embedded_apostrophe(input: &str, index: usize) -> bool {
+    input[..index].chars().next_back().is_some_and(char::is_alphanumeric)
+        && input[index + 1..].chars().next().is_some_and(char::is_alphanumeric)
+}
+
 fn matching_bracket(input: &str, open: usize) -> Result<usize, ParseError> {
     let mut depth = 0_u32;
     let mut parentheses = 0_u32;
@@ -1290,6 +1296,7 @@ fn matching_bracket(input: &str, open: usize) -> Result<usize, ParseError> {
             continue;
         }
         match character {
+            '\'' if embedded_apostrophe(input, index) => {}
             '\'' | '"' => quote = Some(character),
             '[' if parentheses == 0 => depth = depth.saturating_add(1),
             '(' => parentheses = parentheses.saturating_add(1),
@@ -1335,6 +1342,7 @@ fn split_variants(input: &str) -> Result<Vec<&str>, ParseError> {
             continue;
         }
         match character {
+            '\'' if embedded_apostrophe(input, index) => {}
             '\'' | '"' => quote = Some(character),
             '[' if parentheses == 0 => bracket_depth = bracket_depth.saturating_add(1),
             ']' if parentheses == 0 => bracket_depth = bracket_depth.saturating_sub(1),
@@ -1381,6 +1389,7 @@ fn find_top_level_sequence(input: &str, target: &str) -> Option<usize> {
             continue;
         }
         match character {
+            '\'' if embedded_apostrophe(input, index) => {}
             '\'' | '"' => quote = Some(character),
             '[' if parentheses == 0 => bracket_depth = bracket_depth.saturating_add(1),
             ']' if parentheses == 0 => bracket_depth = bracket_depth.saturating_sub(1),
@@ -1424,13 +1433,14 @@ where
             continue;
         }
         match character {
+            '\'' if embedded_apostrophe(input, index) => {}
             '\'' | '"' => quote = Some(character),
             '[' if parentheses == 0 => bracket_depth = bracket_depth.saturating_add(1),
             ']' if parentheses == 0 => bracket_depth = bracket_depth.saturating_sub(1),
             '(' => parentheses = parentheses.saturating_add(1),
             ')' => parentheses = parentheses.saturating_sub(1),
             character if bracket_depth == 0 && parentheses == 0 && predicate(character) => {
-                return Some(index)
+                return Some(index);
             }
             _ => {}
         }
@@ -1506,7 +1516,7 @@ pub fn decode_arbitrary(input: &str) -> Result<String, DecodeError> {
     let mut url_depth = None;
     let mut parentheses = 0_u32;
 
-    for character in input.chars() {
+    for (index, character) in input.char_indices() {
         if escaped {
             if matches!(character, ';' | '{' | '}') {
                 output.push('\\');
@@ -1527,6 +1537,7 @@ pub fn decode_arbitrary(input: &str) -> Result<String, DecodeError> {
             continue;
         }
         match character {
+            '\'' if embedded_apostrophe(input, index) => output.push(character),
             '\'' | '"' => {
                 quote = Some(character);
                 output.push(character);
@@ -1574,6 +1585,14 @@ mod tests {
         decode_arbitrary, parse, parse_bytes, parse_value_at, selector_subject_end, ParseErrorKind,
         ValueAst, VariantKind,
     };
+
+    #[test]
+    fn parses_embedded_apostrophe_without_hiding_modifiers() {
+        assert!(parse("content-[don't]/2").is_ok());
+        assert!(parse("bg-[url(john's.jpg)]/50").is_ok());
+        assert!(parse("content-['inside ] brackets']").is_ok());
+        assert_eq!(decode_arbitrary("don't_stop").unwrap(), "don't stop");
+    }
 
     #[test]
     fn parses_variants_values_modifiers_and_important() {

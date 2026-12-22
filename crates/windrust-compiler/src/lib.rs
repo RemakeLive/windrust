@@ -3298,6 +3298,19 @@ mod tests {
     }
 
     #[test]
+    fn text_scanning_does_not_lower_unknown_star_variants_as_plain_utilities() {
+        let mut compiler = Compiler::new(
+            CompilerConfig::new().with_serialization_mode(CssSerializationMode::Minified),
+        );
+        compiler
+            .update_source(SourceInput::new(SourceId::new("classes.txt"), "*:p-4 flex"))
+            .expect("source ID is valid");
+        let output = compiler.build();
+        assert!(output.css().contains(".flex{display:flex;}"));
+        assert!(!output.css().contains(".p-4{"));
+    }
+
+    #[test]
     fn compiles_deduplicated_candidates_through_the_initial_pipeline() {
         let mut compiler = Compiler::new(
             CompilerConfig::new().with_serialization_mode(CssSerializationMode::Minified),
