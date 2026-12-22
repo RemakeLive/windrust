@@ -2669,7 +2669,7 @@ fn lower_candidate_rules(
                     tie_breaker.saturating_add(u64::from(order_delta)),
                 )
                 .with_width_order(width_order)
-                .with_container_width_order(container_width_order),
+                .with_container_width_order(container_width_order.clone()),
             ),
         );
     }

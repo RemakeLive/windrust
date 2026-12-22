@@ -6,7 +6,7 @@
 use std::{collections::BTreeMap, error::Error, fmt};
 
 use serde::Serialize;
-use windrust_css_ir::{ContainerWidthOrder, CssRule, CONTAINER_WIDTH_ORDER_ZERO};
+use windrust_css_ir::{ContainerWidthOrder, CssRule, CONTAINER_WIDTH_UNIT_SLOTS};
 use windrust_diagnostics::{Diagnostic, DiagnosticCode};
 use windrust_span::{SourceId, Span};
 use windrust_syntax::selector_subject_end;
@@ -1545,23 +1545,14 @@ pub fn container_width_constraint_ordering(
     candidate: &CandidateAst<'_>,
     theme: &Theme,
 ) -> ContainerWidthOrder {
-    let mut ordering = CONTAINER_WIDTH_ORDER_ZERO;
-    for variant in candidate.variants() {
+    ContainerWidthOrder::from_constraints(candidate.variants().iter().filter_map(|variant| {
         let VariantKind::Named { name, value, modifier } = variant.kind() else {
-            continue;
+            return None;
         };
-        let Some((is_max, unit, magnitude)) = container_width_key(name, value, modifier, theme)
-        else {
-            continue;
-        };
-        if is_max {
-            let inverted = ((1_u32 << 28) - 1).saturating_sub(magnitude);
-            ordering[1][unit] = ordering[1][unit].max(inverted);
-        } else {
-            ordering[0][unit] = ordering[0][unit].max(magnitude);
-        }
-    }
-    ordering
+        let (is_max, unit, magnitude) = container_width_key(name, value, modifier, theme)?;
+        let rank = if is_max { ((1_u32 << 28) - 1).saturating_sub(magnitude) } else { magnitude };
+        Some((is_max, unit, rank))
+    }))
 }
 
 fn container_width_key(
@@ -1599,7 +1590,7 @@ fn container_width_key(
 
 fn container_length_key(value: &str) -> (usize, u32) {
     let Some((magnitude, unit)) = split_length(value) else {
-        return (50, 1);
+        return (CONTAINER_WIDTH_UNIT_SLOTS - 1, 1);
     };
     // Each recognized unit keeps its own slot (slots 0..=17 preserve the
     // relative order of the earlier unit families), so magnitudes are only
@@ -1659,7 +1650,7 @@ fn container_length_key(value: &str) -> (usize, u32) {
         "rex" => 48,
         "ric" => 49,
         // Unsupported lengths are grouped without magnitude comparisons.
-        _ => return (50, 1),
+        _ => return (CONTAINER_WIDTH_UNIT_SLOTS - 1, 1),
     };
     (unit_rank, ordered_float_bits(magnitude) >> 4)
 }
@@ -1833,8 +1824,13 @@ mod tests {
         let first = super::container_length_key("10vmax").0;
         let second = super::container_length_key("20svmax").0;
         assert_ne!(first, second);
-        assert_ne!(stacked[0][first], 0);
-        assert_ne!(stacked[0][second], 0);
+        assert_eq!(
+            stacked,
+            super::ContainerWidthOrder::from_constraints([
+                (false, first, super::container_length_key("10vmax").1),
+                (false, second, super::container_length_key("20svmax").1),
+            ])
+        );
         assert_ne!(ordering("cq-[10vmax]:p-4"), stacked);
     }
 
