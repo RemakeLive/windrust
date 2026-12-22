@@ -549,7 +549,7 @@ pub fn apply_candidate_at_offset(input: &str, offset: u32) -> Option<ApplyCandid
     while start <= target && target < end {
         let item_end = match next_boundary(input, start, end).ok()? {
             Boundary::Semicolon { end: item_end } => item_end,
-            Boundary::End => end,
+            Boundary::End => return None,
             Boundary::Block { open, close } => {
                 if target <= open {
                     return None;
@@ -558,8 +558,12 @@ pub fn apply_candidate_at_offset(input: &str, offset: u32) -> Option<ApplyCandid
                     start = close + 1;
                     continue;
                 }
-                let prelude = trim_leading_css_trivia(&input[start..open]);
-                if is_declaration_at_rule(prelude) || is_keyframes_at_rule(prelude) {
+                let prelude = trim_leading_css_trivia(&input[start..open]).trim_end();
+                if in_style_rule
+                    || prelude.is_empty()
+                    || is_declaration_at_rule(prelude)
+                    || is_keyframes_at_rule(prelude)
+                {
                     return None;
                 }
                 in_style_rule |= !prelude.starts_with('@');

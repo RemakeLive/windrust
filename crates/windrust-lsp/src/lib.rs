@@ -653,26 +653,13 @@ impl LanguageServer for Backend {
         let position = params.text_document_position_params.position;
         let snapshot = self.lock_state().query_snapshot(&uri);
         let Some((source, compiler)) = snapshot else { return Ok(None) };
-        let Some((word, class_list)) = hover_candidate(&uri, &source, position) else {
-            return Ok(None);
-        };
-        let Some(info) = compiler.hover(&word) else { return Ok(None) };
-        let class_list_css = class_list
-            .filter(|classes| classes.split_whitespace().nth(1).is_some())
-            .and_then(|classes| compiler.preview_class_list(&classes).ok())
-            .map(|output| output.css().to_owned())
-            .filter(|css| !css.is_empty());
-        let mut content = format!("{}\n\n`{}`", info.description, info.candidate);
-        if let Some(css) = info.css {
-            content.push_str(&format!("\n\n```css\n{css}\n```"));
-        }
-        if let Some(css) = class_list_css {
-            content.push_str(&format!("\n\nGenerated class-list CSS:\n\n```css\n{css}\n```"));
-        }
-        Ok(Some(Hover {
-            contents: HoverContents::Scalar(MarkedString::String(content)),
-            range: None,
-        }))
+        let hover = tokio::task::spawn_blocking(move || {
+            hover_for_document(&compiler, &uri, &source, position)
+        })
+        .await
+        .ok()
+        .flatten();
+        Ok(hover)
     }
 }
 
@@ -997,7 +984,31 @@ fn position_at(source: &str, offset: u32) -> Position {
     Position { line, character }
 }
 
+fn hover_for_document(
+    compiler: &Compiler,
+    uri: &Url,
+    source: &str,
+    position: Position,
+) -> Option<Hover> {
+    let (word, class_list) = hover_candidate(compiler, uri, source, position)?;
+    let info = compiler.hover(&word)?;
+    let class_list_css = class_list
+        .filter(|classes| classes.split_whitespace().nth(1).is_some())
+        .and_then(|classes| compiler.preview_class_list(&classes).ok())
+        .map(|output| output.css().to_owned())
+        .filter(|css| !css.is_empty());
+    let mut content = format!("{}\n\n`{}`", info.description, info.candidate);
+    if let Some(css) = info.css {
+        content.push_str(&format!("\n\n```css\n{css}\n```"));
+    }
+    if let Some(css) = class_list_css {
+        content.push_str(&format!("\n\nGenerated class-list CSS:\n\n```css\n{css}\n```"));
+    }
+    Some(Hover { contents: HoverContents::Scalar(MarkedString::String(content)), range: None })
+}
+
 fn hover_candidate(
+    compiler: &Compiler,
     uri: &Url,
     source: &str,
     position: Position,
@@ -1020,6 +1031,16 @@ fn hover_candidate(
     if framework == Framework::Html {
         return None;
     }
+    // Avoid parsing a whole template on arbitrary prose/identifier hovers. This
+    // fallback recovers generated CSS for recognized but non-previewable forms.
+    let token = word_at_position(source, position)?;
+    let possible_candidate = if framework == Framework::Svelte {
+        let token = token.strip_prefix("class:").unwrap_or(&token);
+        token.split_once("={").map_or(token, |(class, _)| class)
+    } else {
+        &token
+    };
+    compiler.hover(possible_candidate)?.css?;
     extract_for_framework(source, framework)
         .ok()?
         .into_iter()
@@ -1831,6 +1852,8 @@ p-4`} />;"#,
             ("styles.css", r#".card { content: "@apply flex"; }"#, "flex", None),
             ("styles.css", r#".card { /* @apply flex; */ }"#, "flex", None),
             ("styles.css", r#".card { display: flex; }"#, "flex", None),
+            ("styles.css", r#".card { @apply flex }"#, "flex", None),
+            ("styles.css", r#".card { &:hover { @apply flex; } }"#, "flex", None),
             (
                 "script.js",
                 r#"const styles = clsx("mystery");"#,
