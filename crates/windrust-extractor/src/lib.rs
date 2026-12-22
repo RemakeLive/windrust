@@ -353,16 +353,32 @@ fn collect_helpers<'a>(
 }
 
 fn interpolation_like_words(source: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let bytes = source.as_bytes();
+    let mut cursor = 0;
+    let mut allow_balanced_markers = true;
     // HTML splits class tokens on ASCII whitespace only.
-    source
-        .split_inclusive([' ', '\t', '\n', '\r', '\u{c}'])
-        .scan(0, |offset, word| {
-            let start = *offset;
-            *offset += word.len();
-            let end = start + word.trim_end_matches([' ', '\t', '\n', '\r', '\u{c}']).len();
-            Some((word, start..end))
-        })
-        .filter_map(|(word, range)| word.contains("${").then_some(range))
+    let is_whitespace = |byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c);
+    std::iter::from_fn(move || {
+        let marker = cursor + source[cursor..].find("${")?;
+        let start = bytes[cursor..marker]
+            .iter()
+            .rposition(|&byte| is_whitespace(byte))
+            .map_or(cursor, |space| cursor + space + 1);
+        let marker_end = if allow_balanced_markers {
+            if let Some(close) = braced_expression_end(bytes, marker + 1) {
+                close + 1
+            } else {
+                // Do not repeatedly scan the tail for a close after an unmatched marker.
+                allow_balanced_markers = false;
+                marker + 2
+            }
+        } else {
+            marker + 2
+        };
+        let end = skip_while(bytes, marker_end, |byte| !is_whitespace(byte));
+        cursor = end;
+        Some(start..end)
+    })
 }
 
 fn normalize_ranges(ranges: &mut Vec<Range<usize>>) {
@@ -986,8 +1002,8 @@ mod tests {
 
     #[test]
     fn keeps_static_html_and_astro_classes_around_interpolation_like_text() {
-        let source =
-            r#"<div class="p-4 ${x} grid hover:p-${size} flex content-['${literal}']"></div>"#;
+        let source = r#"<div class="p-4 ${pick({ width: 'p-8' }) + b} grid
+            hover:p-${size} flex content-['${literal}']"></div>"#;
         assert_eq!(raws(source), ["p-4", "grid", "flex", "content-['${literal}']"]);
         for framework in [Framework::Html, Framework::Astro] {
             let classes = extract_for_framework(source, framework).unwrap();
