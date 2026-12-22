@@ -308,3 +308,29 @@ fn explain_and_build_accept_warning_only_browser_diagnostics() {
     assert!(String::from_utf8_lossy(&build.stderr).contains("browser.unsupported"));
     assert!(String::from_utf8_lossy(&build.stdout).contains("field-sizing:content"));
 }
+
+#[cfg(unix)]
+#[test]
+fn linked_source_discovered_during_directory_scan_warns_on_stderr() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("sources");
+    fs::create_dir(&directory).unwrap();
+    let target = temp.path().join("page.html");
+    fs::write(&target, r#"<div class="flex"></div>"#).unwrap();
+    let alias = directory.join("linked.html");
+    symlink(&target, &alias).unwrap();
+
+    let discovered =
+        Command::new(env!("CARGO_BIN_EXE_windrust")).arg("build").arg(&directory).output().unwrap();
+    assert!(discovered.status.success());
+    assert!(!String::from_utf8_lossy(&discovered.stdout).contains(".flex{"));
+    let notice = String::from_utf8_lossy(&discovered.stderr);
+    assert!(notice.contains("skipped linked source") && notice.contains("linked.html"), "{notice}");
+
+    let explicit =
+        Command::new(env!("CARGO_BIN_EXE_windrust")).arg("build").arg(&alias).output().unwrap();
+    assert!(explicit.status.success(), "{}", String::from_utf8_lossy(&explicit.stderr));
+    assert!(String::from_utf8_lossy(&explicit.stdout).contains(".flex{display:flex;}"));
+}
