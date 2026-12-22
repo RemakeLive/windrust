@@ -677,10 +677,17 @@ impl ParseError {
         } else {
             span.start() + relative.min(span.len())
         };
-        let byte = absolute;
+        self.to_diagnostic_at_source_span(source, Span::empty(absolute))
+    }
+
+    /// Converts the error using a mapped source span rather than adding its candidate offset.
+    /// A decoder can use the complete source candidate if the exact byte is not representable.
+    #[must_use]
+    pub fn to_diagnostic_at_source_span(&self, source: SourceId, span: Span) -> Diagnostic {
+        let byte = span.start();
         Diagnostic::error(self.kind.code(), format!("{} at byte {byte}", self.description()))
             .with_source(source)
-            .with_span(Span::empty(absolute))
+            .with_span(span)
             .with_explanation("The candidate does not match the versioned native class grammar.")
     }
 

@@ -1172,7 +1172,13 @@ impl Compiler {
                     {
                         for span in spans {
                             if let Some(error) = &entry.syntax_error {
-                                diagnostics.push(error.to_diagnostic(source_id.clone(), *span));
+                                diagnostics.push(candidate_syntax_diagnostic(
+                                    error,
+                                    source_id,
+                                    *span,
+                                    raw,
+                                    self.sources.get(source_id),
+                                ));
                             }
                             for diagnostic in &entry.diagnostics {
                                 diagnostics.push(
@@ -2871,6 +2877,27 @@ fn class_list_token_end(source: &str, start: usize) -> usize {
         cursor += character.len_utf8();
     }
     cursor
+}
+
+fn candidate_syntax_diagnostic(
+    error: &ParseError,
+    source_id: &SourceId,
+    span: Span,
+    class: &str,
+    source: Option<&SourceInput>,
+) -> Diagnostic {
+    let original =
+        source.and_then(|source| source.content().get(span.start() as usize..span.end() as usize));
+    if let Some(original) = original.filter(|original| *original != class) {
+        let decoded = decode_html_attribute(original);
+        let offset = error.offset().min(class.len());
+        let mapped = decoded
+            .source_range(offset..offset)
+            .and_then(|range| u32::try_from(range.start).ok())
+            .map_or(span, |relative| Span::empty(span.start() + relative));
+        return error.to_diagnostic_at_source_span(source_id.clone(), mapped);
+    }
+    error.to_diagnostic(source_id.clone(), span)
 }
 
 fn validate_candidate(
@@ -4653,7 +4680,7 @@ mod tests {
                 SourceInput::new(source_id.clone(), source),
                 [CandidateInput::new("p&#45;4", span)
                     .with_html_attribute(true)
-                    .with_extraction_mode(ExtractionMode::Static)],
+                    .with_extraction_mode(windrust_scanner::ExtractionMode::Static)],
             )
             .unwrap();
         assert!(compiler.build().css().contains(".p-4"));
@@ -4665,6 +4692,31 @@ mod tests {
             ),
             Err(CompilerError::InvalidCandidateSpan { .. }),
         ));
+    }
+
+    #[test]
+    fn html_attribute_syntax_errors_use_original_offsets_in_the_span_and_message() {
+        let mut compiler = Compiler::new(CompilerConfig::new());
+        let source = "<div title='é' class='hover&colon;p-[]'>";
+        let original = "hover&colon;p-[]";
+        let decoded = "hover:p-[]";
+        let offset = windrust_syntax::parse(decoded).unwrap_err().offset();
+        let start = source.find(original).unwrap() as u32;
+        let expected = start + (offset + original.len() - decoded.len()) as u32;
+        compiler
+            .update_source_with_candidates(
+                SourceInput::new(SourceId::new("template.html"), source),
+                [CandidateInput::new(
+                    original,
+                    Span::new(start, start + original.len() as u32).unwrap(),
+                )
+                .with_html_attribute(true)],
+            )
+            .unwrap();
+        let output = compiler.build();
+        let diagnostic = &output.diagnostics()[0];
+        assert_eq!(diagnostic.span(), Some(Span::empty(expected)));
+        assert!(diagnostic.message().ends_with(&format!("at byte {expected}")));
     }
 
     #[test]
