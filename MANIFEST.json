@@ -12,7 +12,7 @@
       "MANIFEST.json"
     ]
   },
-  "file_count": 350,
+  "file_count": 351,
   "files": [
     ".cargo/config.toml",
     ".gitattributes",
@@ -167,6 +167,7 @@
     "docs/roadmap/PHASE_4_BINDINGS_CLI.md",
     "docs/roadmap/PHASE_5_ADAPTERS.md",
     "docs/roadmap/PHASE_6_ECOSYSTEM.md",
+    "docs/scripts/check-wasm-pin.mjs",
     "docs/scripts/check.mjs",
     "docs/scripts/reference.mjs",
     "docs/templates/ADR_TEMPLATE.md",

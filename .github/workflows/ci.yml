@@ -284,7 +284,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Audit JavaScript dependencies
-        run: npm audit --audit-level=high
+        run: npm audit --audit-level=moderate
       - name: Lint JavaScript adapters
         run: npm run lint
       - name: Typecheck JavaScript adapters
@@ -429,11 +429,13 @@ jobs:
         with:
           target: ${{ matrix.target == 'x86_64-apple-darwin' && matrix.target || '' }}
       - name: Install LLVM linker (Windows)
-        # .cargo/config.toml selects `lld-link` for MSVC targets; the
-        # windows-latest image does not ship it, so install LLVM explicitly.
+        # Keep the linker used by the verified Windows runner pinned.
         if: matrix.os == 'windows-latest'
         run: |
-          choco install llvm --no-progress -y
+          choco install llvm --version=20.1.8 --allow-downgrade --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = & "C:\Program Files\LLVM\bin\lld-link.exe" --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch "\b20\.1\.8\b") { throw "Expected lld-link 20.1.8, got $version" }
           echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
       - name: Install dependencies
         run: npm ci
@@ -491,6 +493,8 @@ jobs:
         run: npm exec --offline -- napi artifacts --cwd packages/windrust-napi --output-dir .
       - name: Assemble platform packages
         run: npm run prepare:release --workspace=@windrust/napi
+      - name: Strip native binaries from the assembled root package
+        run: npm run validate:packages -- --strip-native-root
       - name: Validate assembled package contents
         run: npm run validate:packages
       - name: Smoke test assembled packed packages

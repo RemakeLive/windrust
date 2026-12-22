@@ -10,12 +10,15 @@
     "build": "vizepress build .",
     "preview": "vizepress preview .",
     "reference": "node scripts/reference.mjs",
-    "check": "node scripts/reference.mjs --check && npm run build && node scripts/check.mjs"
+    "check": "node scripts/check-wasm-pin.mjs && node scripts/reference.mjs --check && npm run build && node scripts/check.mjs"
   },
   "devDependencies": {
     "@remakelive/vizepress": "https://github.com/RemakeLive/vizepress/releases/download/v0.1.0-alpha.0/remakelive-vizepress-0.1.0-alpha.0.tar.gz",
     "@windrust/wasm": "https://github.com/RemakeLive/windrust/releases/download/v0.2.0/windrust-wasm-0.2.0.tgz",
     "playwright": "1.66.0",
     "vue": "3.5.47"
+  },
+  "overrides": {
+    "markdown-it": "14.3.3"
   }
 }

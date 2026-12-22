@@ -53,17 +53,20 @@ assembles them in a separate packaging job. With all four native artifacts in
 ```sh
 npm exec --offline -- napi artifacts --cwd packages/windrust-napi --output-dir .
 npm run prepare:release --workspace=@windrust/napi
+npm run validate:packages -- --strip-native-root
 ```
 
 The first command copies the binaries into the platform packages. The second
 updates the optional dependencies in the root package and validates the package
-layout. CI uploads the prepared npm tarballs and their SHA-256 checksums.
+layout. The third command validates the platform copies before removing native
+binaries from the release root. CI uploads the prepared npm tarballs and their SHA-256 checksums.
 
 The checkout leaves the platform dependencies for the release preparation step
 so `npm ci` can run before the platform packages exist on npm. A local
 `npm pack --workspace=@windrust/napi` requires a bundled native build. The
 assembled release pack MUST declare all four exact optional dependency versions
-and pass validation with a nonempty native binary in each platform tarball.
+and pass validation with no native binary in the root tarball and a nonempty
+native binary in each platform tarball.
 
 The WASM package MUST include the binary and web bindings verified by the WASM
 CI job. The packaging job downloads those bindings alongside the native
@@ -84,8 +87,8 @@ Before publishing, run `cargo package --locked --workspace`,
 checkout containing the built native and WASM artifacts. The smoke tests MUST
 install packed tarballs in separate temporary projects and compile CSS without
 workspace symlinks. `@windrust/bun` MUST be packed and installed together with
-`@windrust/node`, `@windrust/napi`, and the current platform package. The packed smoke tests
-remove the copied root binding before loading the separately installed platform binding.
+`@windrust/node`, `@windrust/napi`, and the current platform package. The release smoke tests reject root binaries and load the separately installed
+platform binding. Local native builds remove their fallback from the smoke fixture only.
 Use `-- --built-native` after the smoke command only for a current-platform build that has
 not gone through release assembly.
 
@@ -113,6 +116,12 @@ Verify an individual download with the GitHub CLI.
 ```sh
 gh attestation verify windrust-vite-X.Y.Z.tgz --repo RemakeLive/windrust
 ```
+
+Once the stable GitHub release and its WASM tarball are published, update
+`@windrust/wasm` in `docs/package.json` and regenerate the docs lockfile.
+The docs build verifies the pin agrees with the lock, and canonical docs CI
+also compares it with GitHub's latest published stable release. Do not point the
+docs at a not-yet-published tag during the version bump.
 
 npm registry publication is a separate operation. If publishing there, use the
 verified tarballs from that release. The N-API npm lifecycle hook prepares its

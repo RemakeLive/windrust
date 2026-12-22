@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -54,13 +54,17 @@ export function packCurrentNativePlatform(destination, { builtNative = false, pl
   return { tarball, binary, packageName: metadata.name };
 }
 
-export function requireInstalledNativePlatform(project, { packageName, binary }) {
+export function requireInstalledNativePlatform(project, { packageName, binary }, { builtNative = false } = {}) {
   const binding = join(project, "node_modules", packageName, binary);
   const stat = statSync(binding, { throwIfNoEntry: false });
   if (!stat?.isFile() || stat.size === 0) {
     throw new Error(`${packageName} did not install ${binary}`);
   }
   // Exercise the separately packed platform addon through the published loader.
-  const bundled = join(project, "node_modules", "@windrust", "napi", binary);
-  rmSync(bundled, { force: true });
+  const root = join(project, "node_modules", "@windrust", "napi");
+  const bundled = readdirSync(root).filter((name) => name.endsWith(".node"));
+  if (bundled.length && !builtNative) {
+    throw new Error("@windrust/napi release root must not contain native binaries");
+  }
+  for (const name of bundled) rmSync(join(root, name), { force: true });
 }
