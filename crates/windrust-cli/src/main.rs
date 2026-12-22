@@ -696,6 +696,7 @@ fn watch_inputs(options: &Options, snapshot: &StylesheetSnapshot) -> Vec<(PathBu
         .chain(&snapshot.referenced)
         .chain(&options.config)
         .map(|path| (stable_path(path), path.is_dir()))
+        .chain(snapshot.input_aliases.iter().cloned().map(|path| (path, false)))
         .chain(
             snapshot
                 .restricted_dependencies
@@ -706,15 +707,30 @@ fn watch_inputs(options: &Options, snapshot: &StylesheetSnapshot) -> Vec<(PathBu
         .collect()
 }
 
-fn matches_watch(path: &Path, key: &Path, watches: &[(PathBuf, bool)]) -> bool {
+fn matches_watch(path: &Path, watches: &[(PathBuf, bool)]) -> bool {
     watches.iter().any(|(input, directory)| {
-        key == input
-            || path == input
+        path == input
             || (*directory
-                && key.strip_prefix(input).is_ok_and(|relative| !is_ignored_directory(relative)))
+                && path.strip_prefix(input).is_ok_and(|relative| {
+                    !is_ignored_directory(relative)
+                        && !path
+                            .ancestors()
+                            .take_while(|ancestor| *ancestor != input.as_path())
+                            .any(is_symbolic_link)
+                }))
             // A missing dependency may be created together with its parent tree.
-            || input.starts_with(key)
+            || input.starts_with(path)
     })
+}
+
+fn is_symbolic_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink())
+}
+
+fn link_entry(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    Some(fs::canonicalize(parent).ok()?.join(path.file_name()?))
 }
 
 fn subscription_root(path: &Path, directory: bool) -> (&Path, RecursiveMode) {
@@ -802,7 +818,7 @@ fn run_watch(options: Options) -> Result<(), CliError> {
                             && !path.file_name().is_some_and(|name| {
                                 name.to_string_lossy().starts_with(".windrust-output-")
                             })
-                            && matches_watch(path, &key, &watches)
+                            && matches_watch(path, &watches)
                     });
                 }
                 events.retain(|event| !event.paths.is_empty());
@@ -819,9 +835,10 @@ fn run_watch(options: Options) -> Result<(), CliError> {
                                 || current.entries.keys().any(|entry| entry.starts_with(&key))
                         })
                 });
-                let restricted_paths_changed = snapshot
-                    .as_ref()
-                    .is_some_and(StylesheetSnapshot::resolved_dependencies_changed);
+                let restricted_paths_changed = snapshot.as_ref().is_some_and(|current| {
+                    current.resolved_dependencies_changed()
+                        || current.resolved_input_targets_changed()
+                });
                 if styles_changed || restricted_paths_changed {
                     snapshot = None;
                     rebuild_stylesheets = true;
@@ -918,7 +935,7 @@ fn apply_watch_event(
         let is_file = path.is_file();
         let is_supported = is_supported_source(path);
 
-        if is_stylesheet(path) {
+        if is_stylesheet(path) || is_symbolic_link(path) {
             continue;
         }
 
@@ -956,6 +973,8 @@ struct StylesheetSnapshot {
     files: BTreeMap<PathBuf, StylesheetFile>,
     referenced: BTreeSet<PathBuf>,
     restricted_dependencies: BTreeMap<PathBuf, PathBuf>,
+    input_targets: BTreeMap<PathBuf, PathBuf>,
+    input_aliases: BTreeSet<PathBuf>,
     // Authored composition depends on this snapshot and active configuration,
     // not on the candidates discovered in other source files.
     authored_output: RefCell<Option<AuthoredStylesheetOutput>>,
@@ -984,6 +1003,20 @@ impl StylesheetSnapshot {
             files: BTreeMap::new(),
             referenced: BTreeSet::new(),
             restricted_dependencies: BTreeMap::new(),
+            input_targets: options
+                .inputs
+                .iter()
+                .chain(&options.stylesheet_inputs)
+                .filter_map(|path| fs::canonicalize(path).ok().map(|target| (path.clone(), target)))
+                .collect(),
+            input_aliases: options
+                .inputs
+                .iter()
+                .chain(&options.stylesheet_inputs)
+                .flat_map(|path| path.ancestors())
+                .filter(|path| is_symbolic_link(path))
+                .filter_map(link_entry)
+                .collect(),
             authored_output: RefCell::new(None),
             #[cfg(test)]
             authored_transforms: std::cell::Cell::new(0),
@@ -1043,6 +1076,12 @@ impl StylesheetSnapshot {
         }
         Ref::map(self.authored_output.borrow(), |output| {
             output.as_ref().expect("stylesheet output was initialized")
+        })
+    }
+
+    fn resolved_input_targets_changed(&self) -> bool {
+        self.input_targets.iter().any(|(path, target)| {
+            fs::canonicalize(path).map_or(true, |resolved| &resolved != target)
         })
     }
 
@@ -1169,16 +1208,10 @@ fn resolve_stylesheet_path(
     // Watch the symlink entries as well as the resolved target, so replacing a
     // link triggers revalidation even when the old target still exists.
     for ancestor in path.ancestors() {
-        if !fs::symlink_metadata(ancestor).is_ok_and(|metadata| metadata.is_symlink()) {
+        if !is_symbolic_link(ancestor) {
             continue;
         }
-        if let Some(alias) = ancestor
-            .parent()
-            .and_then(|parent| parent.canonicalize().ok())
-            .zip(ancestor.file_name())
-            .map(|(parent, name)| parent.join(name))
-            .filter(|alias| alias.starts_with(root))
-        {
+        if let Some(alias) = link_entry(ancestor).filter(|alias| alias.starts_with(root)) {
             dependencies.insert(alias);
         }
     }
@@ -1569,7 +1602,7 @@ fn collect_path(
     // entry still reports a symlink. Resolve the input once so file and
     // directory targets obey exactly the same checks as direct inputs.
     let resolved;
-    let path = if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) {
+    let path = if is_symbolic_link(path) {
         resolved = fs::canonicalize(path).map_err(|source| input_error(path, source))?;
         validate_linked_input(path, &resolved)?;
         resolved.as_path()
@@ -2088,31 +2121,31 @@ mod tests {
     #[test]
     fn explicit_config_matches_watch_events_inside_an_ignored_directory() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
+        let root = temp.path().canonicalize().unwrap();
         let config = root.join("build/settings.json");
         fs::create_dir(config.parent().unwrap()).unwrap();
         fs::write(&config, "{}").unwrap();
-        let mut options = watch_test_options(root, root.join("out.css"));
+        let mut options = watch_test_options(&root, root.join("out.css"));
         options.config = Some(config.clone());
 
         let snapshot = StylesheetSnapshot::load(&options).unwrap();
         let watches = super::watch_inputs(&options, &snapshot);
-        assert!(super::matches_watch(&config, &stable_path(&config), &watches));
+        assert!(super::matches_watch(&config, &watches));
         let other = root.join("build/other.json");
-        assert!(!super::matches_watch(&other, &stable_path(&other), &watches));
+        assert!(!super::matches_watch(&other, &watches));
     }
 
     #[test]
     fn failed_stylesheet_snapshot_tracks_new_dependencies_for_recovery() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
+        let root = temp.path().canonicalize().unwrap();
         let project = root.join("project");
         let entry_dir = project.join("src");
         fs::create_dir_all(&entry_dir).unwrap();
         let entry = entry_dir.join("app.css");
         let output = root.join("out.css");
         let reference = project.join("shared/recipes.css");
-        let mut options = watch_test_options(root, output.clone());
+        let mut options = watch_test_options(&root, output.clone());
         options.inputs.clear();
         options.stylesheet_inputs.push(entry.clone());
         options.project_root = Some(stable_path(&project));
@@ -2142,16 +2175,12 @@ mod tests {
             (reference.parent().unwrap(), notify::RecursiveMode::NonRecursive)
         );
         fs::write(&reference, "@source unquoted;").unwrap();
-        assert!(super::matches_watch(
-            reference.parent().unwrap(),
-            &stable_path(reference.parent().unwrap()),
-            &watches,
-        ));
+        assert!(super::matches_watch(reference.parent().unwrap(), &watches));
         assert!(super::watch_snapshot(&options, &mut dependencies).unwrap().is_none());
         assert_eq!(fs::read_to_string(&output).unwrap(), last_good);
 
         fs::write(&reference, ".recipe { @apply p-8; }").unwrap();
-        assert!(super::matches_watch(&reference, &stable_path(&reference), &watches));
+        assert!(super::matches_watch(&reference, &watches));
         let repaired = super::watch_snapshot(&options, &mut dependencies).unwrap().unwrap();
         let event = Event::new(EventKind::Any).add_path(reference);
         assert!(super::handle_watch_batch(
@@ -2242,7 +2271,7 @@ mod tests {
         fs::write(outside.join("base.css"), ".recipe { @apply grid; }").unwrap();
         fs::remove_file(&alias).unwrap();
         symlink(&outside, &alias).unwrap();
-        assert!(super::matches_watch(&alias, &stable_path(&alias), &watches));
+        assert!(super::matches_watch(&alias, &watches));
         assert!(snapshot.resolved_dependencies_changed());
         assert!(super::watch_snapshot(&options, &mut Default::default()).unwrap().is_none());
 
@@ -2303,6 +2332,59 @@ mod tests {
         symlink(temp.path().join("missing.html"), &broken).unwrap();
         let error = collect_files(std::slice::from_ref(&broken), None).unwrap_err();
         assert!(error.to_string().contains("broken.html"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_tracks_explicit_link_replacements_but_not_recursive_links() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source_dir = root.join("src");
+        let output = root.join("out.css");
+        fs::create_dir(&source_dir).unwrap();
+        let first = root.join("first.html");
+        let second = root.join("second.html");
+        fs::write(&first, r#"<div class="flex"></div>"#).unwrap();
+        fs::write(&second, r#"<div class="grid"></div>"#).unwrap();
+        let alias = source_dir.join("explicit");
+        let discovered = source_dir.join("discovered.html");
+        symlink(&first, &alias).unwrap();
+        symlink(&second, &discovered).unwrap();
+        let discovered_dir = source_dir.join("discovered-directory");
+        let real_dir = root.join("examples");
+        fs::create_dir(&real_dir).unwrap();
+        fs::write(real_dir.join("sample.html"), r#"<div class="block"></div>"#).unwrap();
+        symlink(&real_dir, &discovered_dir).unwrap();
+
+        let mut options = watch_test_options(&source_dir, output.clone());
+        options.inputs.push(alias.clone());
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        let watches = super::watch_inputs(&options, &snapshot);
+        assert!(super::matches_watch(&alias, &watches));
+        assert!(!super::matches_watch(&discovered, &watches));
+        assert!(!super::matches_watch(&discovered_dir.join("sample.html"), &watches));
+        assert!(super::matches_watch(&first, &watches));
+
+        fs::remove_file(&alias).unwrap();
+        symlink(&second, &alias).unwrap();
+        assert!(snapshot.resolved_input_targets_changed());
+        let mut compiler = super::make_compiler(&options, &snapshot).unwrap();
+        let mut known = BTreeMap::new();
+        let rebuilt = StylesheetSnapshot::load(&options).unwrap();
+        assert!(!rebuilt.resolved_input_targets_changed());
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[Event::new(EventKind::Any).add_path(alias)],
+            &options,
+            &mut known,
+            &rebuilt,
+            true
+        )
+        .unwrap());
+        assert!(fs::read_to_string(output).unwrap().contains(".grid{display:grid;}"));
+        assert_eq!(known.into_keys().collect::<Vec<_>>(), vec![stable_path(&second)]);
     }
 
     #[test]
