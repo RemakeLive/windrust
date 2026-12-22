@@ -11,7 +11,7 @@ use windrust_diagnostics::{Diagnostic, DiagnosticCode};
 use windrust_span::{SourceId, Span};
 use windrust_syntax::selector_subject_end;
 use windrust_syntax::{decode_arbitrary, CandidateAst, ValueAst, VariantAst, VariantKind};
-use windrust_theme::{breakpoint_width_px, split_length, Theme};
+use windrust_theme::{breakpoint_width_px, is_negative_width, split_length, Theme};
 
 /// Stable semantic identifier for a named variant.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -717,11 +717,11 @@ fn apply_one(
                 return Err(VariantError::new(VariantErrorKind::UnknownVariant, name, modifier));
             }
             if let Some(breakpoint) = theme.breakpoint(name) {
-                let breakpoint = safe_selector(breakpoint, name)?;
+                let width = non_negative_width_fragment(name, breakpoint)?;
                 return Ok(CssRule::at_rule(
                     rule.order(),
                     "media",
-                    format!("(min-width: {breakpoint})"),
+                    format!("(min-width: {width})"),
                     vec![rule],
                 ));
             }
@@ -1204,10 +1204,7 @@ fn apply_container_width_fragment(
     container_name: Option<&str>,
     rule: CssRule,
 ) -> Result<CssRule, VariantError> {
-    let width = safe_selector(width, name)?;
-    if width.is_empty() {
-        return Err(VariantError::new(VariantErrorKind::InvalidValue, name, Some(width)));
-    }
+    let width = non_negative_width_fragment(name, width)?;
     let query =
         if name == "cq" { format!("(min-width: {width})") } else { format!("(width < {width})") };
     let prelude = if let Some(container_name) = container_name {
@@ -1265,13 +1262,18 @@ fn resolve_width_value(name: &str, key: &str, theme: &Theme) -> Result<String, V
 }
 
 fn apply_width_fragment(name: &str, width: &str, rule: CssRule) -> Result<CssRule, VariantError> {
-    let width = safe_selector(width, name)?;
-    if width.is_empty() {
-        return Err(VariantError::new(VariantErrorKind::InvalidValue, name, Some(width)));
-    }
+    let width = non_negative_width_fragment(name, width)?;
     let prelude =
         if name == "min" { format!("(min-width: {width})") } else { format!("(width < {width})") };
     Ok(CssRule::at_rule(rule.order(), "media", prelude, vec![rule]))
+}
+
+fn non_negative_width_fragment<'a>(name: &str, width: &'a str) -> Result<&'a str, VariantError> {
+    let width = safe_selector(width, name)?;
+    if width.is_empty() || is_negative_width(width) {
+        return Err(VariantError::new(VariantErrorKind::InvalidValue, name, Some(width)));
+    }
+    Ok(width)
 }
 
 fn safe_selector<'a>(selector: &'a str, name: &str) -> Result<&'a str, VariantError> {
@@ -1817,6 +1819,30 @@ mod tests {
         let rule = apply(&plain, base_rule(), &Theme::default(), &registry)
             .expect("unvarianted rule applies");
         assert!(!rule.has_variant_context());
+    }
+
+    #[test]
+    fn rejects_negative_media_and_container_widths_at_variant_application() {
+        let theme = Theme::builder().breakpoint("reverse", "-10px").build();
+        let registry = VariantRegistry::new();
+        for candidate in [
+            "reverse:p-4",
+            "min-reverse:p-4",
+            "max-reverse:p-4",
+            "cq-reverse:p-4",
+            "min-[-1em]:p-4",
+            "max-[-.5vw]:p-4",
+            "cq-[calc(1px_-_2px)]:p-4",
+        ] {
+            let candidate = parse(candidate).expect("valid candidate syntax");
+            let error = apply(&candidate, base_rule(), &theme, &registry)
+                .expect_err("negative CSS width cannot be emitted");
+            assert_eq!(error.kind(), VariantErrorKind::InvalidValue);
+        }
+        for candidate in ["min-[0px]:p-4", "max-[80vw]:p-4", "cq-[calc(-1px_+_2px)]:p-4"] {
+            let candidate = parse(candidate).expect("valid candidate syntax");
+            assert!(apply(&candidate, base_rule(), &theme, &registry).is_ok());
+        }
     }
 
     #[test]

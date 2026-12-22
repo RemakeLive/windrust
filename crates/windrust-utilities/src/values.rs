@@ -2157,6 +2157,17 @@ pub(super) fn border_value_is_width(value: ValueAst<'_>) -> bool {
     }
 }
 
+pub(super) fn untyped_divide_value_is_width(value: ValueAst<'_>) -> bool {
+    match value {
+        ValueAst::Arbitrary { content, .. } => {
+            // Include negative lengths: they are invalid widths, not colors.
+            matches!(content, "thin" | "medium" | "thick") || valid_length_value(content, false)
+        }
+        ValueAst::CustomProperty { hint, .. } => hint.is_none(),
+        _ => false,
+    }
+}
+
 pub(super) fn border_side_declarations(
     edge: SpacingEdge,
     component: &str,

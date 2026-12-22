@@ -29,8 +29,8 @@ use super::values::{
     safe_arbitrary_with_raw_error, safe_property, shadow_color_custom_properties, shadow_modifier,
     shadow_value, shadow_value_in_namespace, size_value, spacing_declarations, spacing_value,
     static_theme_value, transform_component_values, transform_composition,
-    transform_operation_value, valid_container_name, valid_perspective_value, validate_typed_value,
-    validated_theme_value,
+    transform_operation_value, untyped_divide_value_is_width, valid_container_name,
+    valid_perspective_value, validate_typed_value, validated_theme_value,
 };
 
 /// The category of a utility resolution error.
@@ -1143,6 +1143,15 @@ pub fn resolve(
                     vec![CssDeclaration::new("border-color", color).with_important(important)]
                 }
             } else {
+                // Widths are axis-specific (divide-x / divide-y); they cannot
+                // be rendered as a border color. Dynamic colors need a color hint.
+                if untyped_divide_value_is_width(value) {
+                    return Err(UtilityError::new(
+                        UtilityErrorKind::InvalidValue,
+                        family,
+                        Some(value.content()),
+                    ));
+                }
                 let color = color_value(value, theme, family, ColorKind::Border)?;
                 resolved_value = Some(ResolvedValue::Color(color.clone()));
                 let color = if let Some(modifier) = utility.modifier() {
