@@ -1541,7 +1541,18 @@ fn collect_path(
     files: &mut BTreeMap<PathBuf, ()>,
 ) -> Result<(), CliError> {
     let output = output.map(stable_path);
-    let mut entries = WalkDir::new(path).follow_links(false).into_iter();
+    // WalkDir visits the target of an explicit directory link, but its root
+    // entry still reports a symlink. Resolve the input once so file and
+    // directory targets obey exactly the same checks as direct inputs.
+    let resolved;
+    let path = if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) {
+        resolved = fs::canonicalize(path).map_err(|source| input_error(path, source))?;
+        validate_linked_input(path, &resolved)?;
+        resolved.as_path()
+    } else {
+        path
+    };
+    let mut entries = WalkDir::new(path).follow_links(false).follow_root_links(false).into_iter();
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|error| CliError::Io {
             path: error.path().map_or_else(|| path.to_owned(), Path::to_owned),
@@ -1563,14 +1574,43 @@ fn collect_path(
             entries.skip_current_dir();
             continue;
         }
-        if entry.file_type().is_file()
+        if entry.file_type().is_file() && is_supported_source(entry.path()) {
+            let target = stable_path(entry.path());
+            if output.as_ref() != Some(&target) {
+                files.insert(target, ());
+            }
+        } else if entry.depth() > 0
+            && entry.file_type().is_symlink()
             && is_supported_source(entry.path())
-            && output.as_ref().is_none_or(|output| stable_path(entry.path()) != *output)
         {
-            files.insert(stable_path(entry.path()), ());
+            // Do not silently expand a discovered symlink outside the input
+            // directory (particularly for an authored @source directory).
+            // Leave it untraversed and point callers to explicit inputs.
+            eprintln!(
+                "windrust: skipped linked source {}; pass it as an explicit input to follow it",
+                entry.path().display()
+            );
         }
     }
     Ok(())
+}
+
+fn validate_linked_input(alias: &Path, target: &Path) -> Result<(), CliError> {
+    let metadata = fs::metadata(target).map_err(|source| input_error(alias, source))?;
+    if metadata.is_dir() || (metadata.is_file() && is_supported_source(target)) {
+        Ok(())
+    } else {
+        Err(input_error(
+            alias,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "link target is not a supported source file or directory: {}",
+                    target.display()
+                ),
+            ),
+        ))
+    }
 }
 
 fn is_supported_source(path: &Path) -> bool {
@@ -2209,6 +2249,36 @@ mod tests {
             panic!("invalid directive should fail snapshot discovery");
         };
         assert!(error.to_string().contains("nested.css"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builds_explicit_linked_files_and_directories_without_following_nested_links() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let source_directory = temp.path().join("sources");
+        fs::create_dir(&source_directory).unwrap();
+        let file = source_directory.join("page.html");
+        fs::write(&file, r#"<div class="flex"></div>"#).unwrap();
+        let linked_file = temp.path().join("linked.html");
+        symlink(&file, &linked_file).unwrap();
+        let linked_directory = temp.path().join("linked-sources");
+        symlink(&source_directory, &linked_directory).unwrap();
+        let only_links = temp.path().join("only-links");
+        fs::create_dir(&only_links).unwrap();
+        symlink(&file, only_links.join("linked.html")).unwrap();
+        let output = temp.path().join("out.css");
+
+        for input in [linked_file, linked_directory] {
+            run(["build", input.to_str().unwrap(), "-o", output.to_str().unwrap()]).unwrap();
+            assert!(fs::read_to_string(&output).unwrap().contains(".flex{display:flex;}"));
+        }
+        assert!(collect_files(&[only_links], None).unwrap().is_empty());
+        let broken = temp.path().join("broken.html");
+        symlink(temp.path().join("missing.html"), &broken).unwrap();
+        let error = collect_files(std::slice::from_ref(&broken), None).unwrap_err();
+        assert!(error.to_string().contains("broken.html"));
     }
 
     #[test]

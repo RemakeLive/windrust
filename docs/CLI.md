@@ -56,6 +56,9 @@ Directory scans recurse into supported files. Extensions are case-insensitive.
 The CLI skips the output file and nested directories named `.git`, `node_modules`,
 `target`, `dist`, `build`, `coverage`, `.next`, `.nuxt` or `.svelte-kit`. Unsupported
 extensions are skipped during traversal and rejected when supplied as explicit files.
+Explicit symbolic links are resolved to their target file or directory; the target
+file's extension controls extraction. Directory traversal does not follow discovered
+links and warns when it skips a link with a supported source extension.
 Use UTF-8 files up to 64 MiB each. Config files have a separate 1 MiB limit.
 
 CSS found through ordinary inputs is also transformed. Keep CSS configuration outside
