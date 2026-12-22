@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, MutexGuard,
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use tokio::sync::Mutex as AsyncMutex;
@@ -71,15 +71,20 @@ impl WorkspaceState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ConfigStamp {
     path: PathBuf,
-    modified: Option<SystemTime>,
-    len: u64,
+    // Shared across poll snapshots; no second full copy or timestamp assumption.
+    contents: std::result::Result<Arc<str>, String>,
 }
 
 impl ConfigStamp {
     fn read(path: &Path) -> Option<Self> {
         let path = active_workspace_config(path);
-        let metadata = std::fs::metadata(&path).ok()?;
-        Some(Self { path, modified: metadata.modified().ok(), len: metadata.len() })
+        if !path.exists() {
+            return None;
+        }
+        let contents = windrust_config::read_config_file(&path)
+            .map(Arc::from)
+            .map_err(|error| error.to_string());
+        Some(Self { path, contents })
     }
 }
 
@@ -363,7 +368,7 @@ impl Backend {
         let config_path = root.join(WORKSPACE_CONFIG);
         let workspace = tokio::task::spawn_blocking(move || {
             let config_stamp = ConfigStamp::read(&config_path);
-            let compiler = load_reloaded_config(&config_path)
+            let compiler = reload_config_stamp(config_stamp.as_ref())
                 .map_or_else(|_| Compiler::default(), |(compiler, _)| compiler);
             WorkspaceState {
                 compiler: Arc::new(compiler),
@@ -462,8 +467,9 @@ impl LanguageServer for Backend {
                 config_path: root.join(WORKSPACE_CONFIG),
                 ..WorkspaceState::default()
             };
+            workspace.config_stamp = ConfigStamp::read(&workspace.config_path);
             let config_path = active_workspace_config(&workspace.config_path);
-            let message = match load_workspace_config(&config_path) {
+            let message = match compile_config_stamp(workspace.config_stamp.as_ref()) {
                 Ok(Some(config)) => {
                     workspace.compiler = Arc::new(Compiler::new(config));
                     format!("loaded workspace configuration {}", config_path.display())
@@ -478,7 +484,6 @@ impl LanguageServer for Backend {
                     format!("workspace configuration error: {error}; using built-in defaults")
                 }
             };
-            workspace.config_stamp = ConfigStamp::read(&workspace.config_path);
             self.lock_state().workspaces.insert(root, workspace);
             self.client.log_message(MessageType::INFO, message).await;
         }
@@ -558,7 +563,8 @@ impl LanguageServer for Backend {
             };
             let Ok((stamp, result)) = tokio::task::spawn_blocking(move || {
                 let stamp = ConfigStamp::read(&config_path);
-                (stamp, load_reloaded_config(&config_path))
+                let result = reload_config_stamp(stamp.as_ref());
+                (stamp, result)
             })
             .await
             else {
@@ -748,6 +754,7 @@ fn active_workspace_config(path: &Path) -> PathBuf {
     }
 }
 
+#[cfg(test)]
 fn load_workspace_config(path: &Path) -> std::result::Result<Option<CompilerConfig>, String> {
     if !path.exists() {
         return Ok(None);
@@ -756,18 +763,32 @@ fn load_workspace_config(path: &Path) -> std::result::Result<Option<CompilerConf
     Ok(Some(compiler_config(&file)))
 }
 
-fn load_reloaded_config(config_path: &Path) -> std::result::Result<(Compiler, String), String> {
-    let path = active_workspace_config(config_path);
-    match load_workspace_config(&path)? {
-        Some(config) => Ok((
-            Compiler::new(config),
-            format!("reloaded workspace configuration {}", path.display()),
-        )),
-        None => Ok((
-            Compiler::default(),
-            "workspace configuration removed; using built-in defaults".to_owned(),
-        )),
+fn compile_config_stamp(
+    stamp: Option<&ConfigStamp>,
+) -> std::result::Result<Option<CompilerConfig>, String> {
+    let Some(stamp) = stamp else { return Ok(None) };
+    let contents = stamp.contents.as_ref().map_err(Clone::clone)?;
+    let file = windrust_config::parse_json(contents).map_err(|error| error.to_string())?;
+    Ok(Some(compiler_config(&file)))
+}
+
+fn reload_config_stamp(
+    stamp: Option<&ConfigStamp>,
+) -> std::result::Result<(Compiler, String), String> {
+    if let Some(stamp) = stamp {
+        if let Some(config) = compile_config_stamp(Some(stamp))? {
+            return Ok((
+                Compiler::new(config),
+                format!("reloaded workspace configuration {}", stamp.path.display()),
+            ));
+        }
     }
+    Ok((Compiler::default(), "workspace configuration removed; using built-in defaults".to_owned()))
+}
+
+#[cfg(test)]
+fn load_reloaded_config(config_path: &Path) -> std::result::Result<(Compiler, String), String> {
+    reload_config_stamp(ConfigStamp::read(config_path).as_ref())
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -1726,6 +1747,45 @@ p-4`} />;"#,
         let compiler = Arc::clone(compiler_for_uri(&backend.lock_state(), &uri));
         assert!(compiler.hover("bg-brand").and_then(|info| info.css).is_none());
         std::fs::remove_dir(root).expect("workspace removes");
+    }
+
+    #[tokio::test]
+    async fn reloads_equal_size_configuration_with_identical_modified_time() {
+        use std::fs::{self, FileTimes, OpenOptions};
+
+        let (service, socket) = LspService::new(Backend::new);
+        drop(socket);
+        let backend = service.inner();
+        let root = std::env::temp_dir().join(format!("windrust-lsp-stamp-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let config_path = root.join(super::WORKSPACE_CONFIG);
+        backend.lock_state().workspaces.insert(
+            root.clone(),
+            WorkspaceState { config_path: config_path.clone(), ..Default::default() },
+        );
+        fs::write(&config_path, r##"{"theme":{"colors":{"brand":"#111111"}}}"##).unwrap();
+        let original = fs::metadata(&config_path).unwrap();
+        let uri = Url::from_file_path(root.join("index.html")).unwrap();
+        let current_css = || {
+            compiler_for_uri(&backend.lock_state(), &uri).hover("bg-brand").unwrap().css.unwrap()
+        };
+        backend.refresh_unwatched_configs(false).await;
+        assert!(current_css().contains("#111111"));
+
+        fs::write(&config_path, r##"{"theme":{"colors":{"brand":"#222222"}}}"##).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&config_path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(original.modified().unwrap()))
+            .unwrap();
+        let rewritten = fs::metadata(&config_path).unwrap();
+        assert_eq!(rewritten.len(), original.len());
+        assert_eq!(rewritten.modified().unwrap(), original.modified().unwrap());
+        backend.refresh_unwatched_configs(false).await;
+        assert!(current_css().contains("#222222"));
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

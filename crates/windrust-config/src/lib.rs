@@ -521,7 +521,10 @@ fn check_config_entries(entries: usize) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn read_config_file(path: &Path) -> Result<String, ConfigError> {
+/// Reads a regular UTF-8 configuration file with the same size limit as [`load`].
+///
+/// Returns its contents without parsing, for callers that need to compare snapshots.
+pub fn read_config_file(path: &Path) -> Result<String, ConfigError> {
     let io_error = |error: std::io::Error| ConfigError::Io {
         path: path.display().to_string(),
         message: error.to_string(),
