@@ -272,17 +272,44 @@ fn extract_source(
         if template.scripts.is_empty() && standalone_script {
             match windrust_swc::extract_helper_candidates(source) {
                 Ok(helpers) => collect_helpers(source, helpers, 0, &mut candidates, &mut seen),
-                // HTML fragments need not be valid TSX.
-                Err(error) if !template.is_markup => return Err(script_error(error, 0)),
+                // A standalone fragment can be prose or markup rather than a program.
+                // Keep resource/span failures for inputs not already recognized as markup;
+                // identified script elements still report parse errors above.
+                Err(error)
+                    if !template.is_markup
+                        && error.kind() != &windrust_swc::ExtractionErrorKind::Parse =>
+                {
+                    return Err(script_error(error, 0));
+                }
                 Err(_) => {}
             }
         }
     }
 
     normalize_ranges(&mut ranges);
-    for range in ranges {
+    for (range, has_literal_dollar) in ranges
+        .into_iter()
+        .map(|range| (range, false))
+        .chain(template.literal_dollar_classes.into_iter().map(|range| (range, true)))
+    {
         let Some(region) = source.get(range.clone()) else { continue };
+        let mut skipped = has_literal_dollar.then(|| interpolation_like_words(region).peekable());
         for token in scan_checked(region).map_err(|_| ExtractionError::SourceTooLarge)? {
+            if let Some(skipped) = &mut skipped {
+                let start = token.span().start() as usize;
+                let end = token.span().end() as usize;
+                while skipped.peek().is_some_and(|word| word.end <= start) {
+                    skipped.next();
+                }
+                // "${...}" isn't an interpolation in a quoted HTML/Astro value.
+                // It isn't a utility either: ignore scanner fragments of such a
+                // word, but keep a complete bracketed literal containing it.
+                if skipped.peek().is_some_and(|word| word.start < end)
+                    && !token.raw().contains("${")
+                {
+                    continue;
+                }
+            }
             if let Some(span) = translate_span(token.span(), range.start) {
                 if seen.insert(span) {
                     candidates.push(ExtractedCandidate::new(token.raw(), span));
@@ -325,6 +352,19 @@ fn collect_helpers<'a>(
     }
 }
 
+fn interpolation_like_words(source: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    // HTML splits class tokens on ASCII whitespace only.
+    source
+        .split_inclusive([' ', '\t', '\n', '\r', '\u{c}'])
+        .scan(0, |offset, word| {
+            let start = *offset;
+            *offset += word.len();
+            let end = start + word.trim_end_matches([' ', '\t', '\n', '\r', '\u{c}']).len();
+            Some((word, start..end))
+        })
+        .filter_map(|(word, range)| word.contains("${").then_some(range))
+}
+
 fn normalize_ranges(ranges: &mut Vec<Range<usize>>) {
     ranges.sort_unstable_by_key(|range| (range.start, range.end));
     let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
@@ -343,6 +383,7 @@ fn normalize_ranges(ranges: &mut Vec<Range<usize>>) {
 #[derive(Default)]
 struct TemplateRegions {
     classes: Vec<Range<usize>>,
+    literal_dollar_classes: Vec<Range<usize>>,
     vue_bindings: Vec<Range<usize>>,
     #[cfg(feature = "script-extraction")]
     scripts: Vec<ScriptRegion>,
@@ -593,10 +634,13 @@ fn record_attribute(
                     || name.eq_ignore_ascii_case(b"v-bind:class"))
             {
                 regions.vue_bindings.push(contents);
-            } else if is_static_class_attribute(name)
-                && source.get(contents.clone()).is_some_and(|value| !value.contains("${"))
-            {
-                regions.classes.push(contents);
+            } else if is_static_class_attribute(name) {
+                let Some(value) = source.get(contents.clone()) else { return };
+                if !value.contains("${") {
+                    regions.classes.push(contents);
+                } else if matches!(framework, Framework::Html | Framework::Astro) {
+                    regions.literal_dollar_classes.push(contents);
+                }
             }
         }
         AttributeValue::Expression(contents)
@@ -924,6 +968,38 @@ mod tests {
         let start = usize::try_from(candidate.span().start()).expect("span fits");
         let end = usize::try_from(candidate.span().end()).expect("span fits");
         assert_eq!(&source[start..end], candidate.raw());
+    }
+
+    #[test]
+    fn plain_prose_is_not_required_to_parse_as_script() {
+        for source in [r#"plain text "quoted" p-4"#, "hello < world and p-4"] {
+            assert!(extract(source).unwrap().is_empty(), "{source}");
+        }
+    }
+
+    #[cfg(feature = "script-extraction")]
+    #[test]
+    fn malformed_identified_script_still_reports_an_error() {
+        let source = "<div class='p-4'></div><script>const broken = ;</script>";
+        assert!(matches!(extract(source), Err(super::ExtractionError::Script { .. })));
+    }
+
+    #[test]
+    fn keeps_static_html_and_astro_classes_around_interpolation_like_text() {
+        let source =
+            r#"<div class="p-4 ${x} grid hover:p-${size} flex content-['${literal}']"></div>"#;
+        assert_eq!(raws(source), ["p-4", "grid", "flex", "content-['${literal}']"]);
+        for framework in [Framework::Html, Framework::Astro] {
+            let classes = extract_for_framework(source, framework).unwrap();
+            assert_eq!(
+                classes.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>(),
+                ["p-4", "grid", "flex", "content-['${literal}']"]
+            );
+            for candidate in classes {
+                let span = candidate.span();
+                assert_eq!(&source[span.start() as usize..span.end() as usize], candidate.raw());
+            }
+        }
     }
 
     #[test]
