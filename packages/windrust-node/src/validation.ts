@@ -145,8 +145,8 @@ export function validateCompilerOptions(
   if (options.moduleSource !== undefined && !validModuleSource(options.moduleSource)) {
     throw new TypeError("invalid WASM compiler moduleSource");
   }
-  if (options.virtualModuleId !== undefined && typeof options.virtualModuleId !== "string") {
-    throw new TypeError("Vite virtualModuleId must be a string");
+  if (options.virtualModuleId !== undefined && !nonBlank(options.virtualModuleId)) {
+    throw new TypeError("Vite virtualModuleId must be a non-empty string");
   }
   if (options.include !== undefined && !arrayOf(options.include, isRegExp)) {
     throw new TypeError("Vite include must be an array of regular expressions");

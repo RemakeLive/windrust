@@ -181,11 +181,12 @@ impl BrowserSupportReport {
 /// Per-unit container-query width ordering slots.
 ///
 /// Index 0 stores lower-bound constraints and index 1 stores inverted upper-bound constraints.
-/// Keeping unit families separate avoids letting an unrelated constraint mask same-unit ordering.
-pub type ContainerWidthOrder = [[u32; 16]; 2];
+/// Keeping each distinct unit in its own slot avoids letting an unrelated constraint mask
+/// same-unit ordering: lengths in different units are not compared by magnitude.
+pub type ContainerWidthOrder = [[u32; 32]; 2];
 
 /// Zero value for candidates without container-width constraints.
-pub const CONTAINER_WIDTH_ORDER_ZERO: ContainerWidthOrder = [[0; 16]; 2];
+pub const CONTAINER_WIDTH_ORDER_ZERO: ContainerWidthOrder = [[0; 32]; 2];
 
 /// A stable ordering key assigned before CSS serialization.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -547,6 +548,10 @@ impl CssRule {
         let b = &other.order;
         (a.layer, a.variant, a.width_order, &a.container_width_order)
             .cmp(&(b.layer, b.variant, b.width_order, &b.container_width_order))
+            // A varianted rule whose rank is zero ties with the unvarianted body
+            // on every numeric component; the semantic context breaks the tie so
+            // the varianted rule still serializes after the body.
+            .then_with(|| self.varianted.cmp(&other.varianted))
             .then_with(|| self.stacked_variant_order.len().cmp(&other.stacked_variant_order.len()))
             // For equally deep stacks, higher secondary ranks precede lower
             // ones, so md:focus comes before md:hover regardless of the hash.
@@ -1568,6 +1573,26 @@ mod tests {
         assert_eq!(
             left.to_css(CssSerializationMode::Minified),
             ".flex{display:flex;}.p-4{padding:1rem;}"
+        );
+    }
+
+    #[test]
+    fn rank_zero_varianted_rule_serializes_after_the_unvarianted_body() {
+        // The varianted rule has the lower utility rank, so it would sort
+        // first on utility alone; its semantic variant context must win.
+        let varianted = rule(OrderKey::new(0, 0, 0, 0), ".zero\\:p-4", "padding", "1rem")
+            .with_variant_context(true);
+        let plain = rule(OrderKey::new(0, 0, 9, 0), ".p-4", "padding", "2rem");
+
+        assert_eq!(plain.compare_order(&varianted), std::cmp::Ordering::Less);
+        assert_eq!(varianted.compare_order(&plain), std::cmp::Ordering::Greater);
+
+        let mut document = CssDocument::new();
+        document.push(varianted);
+        document.push(plain);
+        assert_eq!(
+            document.to_css(CssSerializationMode::Minified),
+            ".p-4{padding:2rem;}.zero\\:p-4{padding:1rem;}"
         );
     }
 

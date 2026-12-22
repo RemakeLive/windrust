@@ -1599,22 +1599,49 @@ fn container_width_key(
 
 fn container_length_key(value: &str) -> (usize, u32) {
     let Some((magnitude, unit)) = split_length(value) else {
-        return (15, 1);
+        return (31, 1);
     };
-    let unit_rank = match unit.to_ascii_lowercase().as_str() {
+    // Each recognized unit keeps its own slot (slots 0..=17 preserve the
+    // relative order of the earlier unit families), so magnitudes are only
+    // ever compared within one unit. Preserve the previous magnitude encoding.
+    let unit = unit.to_ascii_lowercase();
+    let unit_rank = match unit.as_str() {
+        // A unitless length is read as pixels, matching `breakpoint_width_px`.
         "" | "px" => 0,
         "rem" => 1,
         "em" => 2,
-        "vw" | "svw" | "lvw" | "dvw" => 3,
-        "vh" | "svh" | "lvh" | "dvh" => 4,
-        "cqw" => 5,
-        "cqh" => 6,
-        "cqi" => 7,
-        "cqb" => 8,
-        "cqmin" => 9,
-        "cqmax" => 10,
-        "%" => 11,
-        _ => 15,
+        "vw" => 3,
+        "svw" => 4,
+        "lvw" => 5,
+        "dvw" => 6,
+        "vh" => 7,
+        "svh" => 8,
+        "lvh" => 9,
+        "dvh" => 10,
+        "cqw" => 11,
+        "cqh" => 12,
+        "cqi" => 13,
+        "cqb" => 14,
+        "cqmin" => 15,
+        "cqmax" => 16,
+        "%" => 17,
+        // Common absolute, font-relative and viewport units have distinct slots.
+        "ch" => 18,
+        "ex" => 19,
+        "cap" => 20,
+        "ic" => 21,
+        "lh" => 22,
+        "rlh" => 23,
+        "pt" => 24,
+        "pc" => 25,
+        "in" => 26,
+        "cm" => 27,
+        "mm" => 28,
+        "q" => 29,
+        "vmin" => 30,
+        // Unsupported lengths are a conservative ordering group. Do not
+        // compare their numeric magnitudes as if they shared one CSS unit.
+        _ => return (31, 1),
     };
     (unit_rank, ordered_float_bits(magnitude) >> 4)
 }
@@ -1673,7 +1700,8 @@ mod tests {
     use windrust_theme::Theme;
 
     use super::{
-        apply, width_variant_ordering, VariantDefinition, VariantErrorKind, VariantRegistry,
+        apply, container_width_constraint_ordering, width_variant_ordering, VariantDefinition,
+        VariantErrorKind, VariantRegistry,
     };
 
     fn base_rule() -> CssRule {
@@ -1709,6 +1737,31 @@ mod tests {
         assert_eq!(super::responsive_width_order(100.0, false, &empty), 500);
         assert_eq!(super::container_length_key("1e2em"), super::container_length_key("100em"));
         assert_ne!(super::container_length_key("1em"), super::container_length_key("1rem"));
+    }
+
+    #[test]
+    fn distinct_container_units_and_lengths_keep_distinct_ordering_keys() {
+        // Distinct units never share a slot, even within one viewport family.
+        assert_ne!(super::container_length_key("10vw").0, super::container_length_key("10svw").0);
+        assert_ne!(super::container_length_key("10vh").0, super::container_length_key("10dvh").0);
+        assert_ne!(super::container_length_key("10ch").0, super::container_length_key("2pt").0);
+        // Unparseable lengths keep the dedicated last slot.
+        assert_eq!(super::container_length_key("var(--w)").0, 31);
+        // Equal spellings of one length tie; ordinary distinct lengths remain ordered.
+        assert_eq!(super::container_length_key("100px"), super::container_length_key("1e2px"));
+        assert!(super::container_length_key("100px") < super::container_length_key("101px"));
+
+        let theme = Theme::default();
+        let ordering = |raw: &str| {
+            let candidate = parse(raw).expect("container candidate is valid");
+            container_width_constraint_ordering(&candidate, &theme)
+        };
+        // Same unit: ascending minima, descending maxima.
+        assert!(ordering("cq-[500px]:p-4") < ordering("cq-[600px]:p-4"));
+        assert!(ordering("@max-[600px]:p-4") < ordering("@max-[500px]:p-4"));
+        // Different units are not magnitude-compared: the vw slot is empty for
+        // the svw candidate, so it sorts first regardless of magnitude.
+        assert!(ordering("cq-[999svw]:p-4") < ordering("cq-[1vw]:p-4"));
     }
 
     #[test]
@@ -1830,9 +1883,14 @@ mod tests {
         assert!(rule.has_variant_context());
 
         let plain = parse("p-4").expect("candidate is valid");
-        let rule = apply(&plain, base_rule(), &Theme::default(), &registry)
+        let plain_rule = apply(&plain, base_rule(), &Theme::default(), &registry)
             .expect("unvarianted rule applies");
-        assert!(!rule.has_variant_context());
+        assert!(!plain_rule.has_variant_context());
+        assert_eq!(
+            plain_rule.compare_order(&rule),
+            std::cmp::Ordering::Less,
+            "rank-zero varianted rule must serialize after the unvarianted body"
+        );
     }
 
     #[test]

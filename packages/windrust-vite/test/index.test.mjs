@@ -107,6 +107,8 @@ test("validates Vite options before constructing a compiler", () => {
   for (const invalid of [
     null, [], { native: FakeNativeCompiler, include: ["*.html"] },
     { native: FakeNativeCompiler, virtualModuleId: 42 },
+    { native: FakeNativeCompiler, virtualModuleId: "" },
+    { native: FakeNativeCompiler, virtualModuleId: "   " },
     { native: FakeNativeCompiler, scope: "x" }, { native: FakeNativeCompiler, pretty: null }
   ]) assert.throws(() => windrust(invalid));
   assert.equal(constructed, 0);
