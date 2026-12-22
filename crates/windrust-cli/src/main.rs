@@ -609,6 +609,9 @@ fn handle_watch_batch(
     if rebuild_stylesheets {
         // A stylesheet can change plugins and source directives. Stage a
         // complete replacement and keep the current state through bad edits.
+        // A retry can see a different configuration even when it reuses the
+        // same stylesheet snapshot (e.g. config is repaired after a bad edit).
+        snapshot.authored_output.replace(None);
         let rebuilt = (|| {
             let mut replacement = make_compiler(options, snapshot)?;
             let mut replacement_known = BTreeMap::new();
@@ -2590,6 +2593,48 @@ mod tests {
         .unwrap());
         assert_eq!(snapshot.authored_transforms.get(), 1);
         assert!(fs::read_to_string(&output).unwrap().contains(".page{display:block;}"));
+    }
+
+    #[test]
+    fn stylesheet_rebuild_retries_with_repaired_configuration_on_the_same_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let stylesheet = root.join("style.css");
+        let config = root.join("windrust.json");
+        let output = root.join("out.css");
+        fs::write(&stylesheet, ".page { @apply bg-brand; }").unwrap();
+        fs::write(&config, "{}").unwrap();
+
+        let mut options = watch_test_options(root, output.clone());
+        options.config = Some(config.clone());
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        let mut compiler = Compiler::default();
+        let mut known = BTreeMap::new();
+        let event = |path| Event::new(EventKind::Any).add_path(path);
+        assert!(!super::handle_watch_batch(
+            &mut compiler,
+            &[event(stylesheet)],
+            &options,
+            &mut known,
+            &snapshot,
+            true
+        )
+        .unwrap());
+        assert!(!output.exists());
+        assert_eq!(snapshot.authored_transforms.get(), 1);
+
+        fs::write(&config, r#"{"theme":{"colors":{"brand":"blue"}}}"#).unwrap();
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[event(config)],
+            &options,
+            &mut known,
+            &snapshot,
+            true
+        )
+        .unwrap());
+        assert_eq!(snapshot.authored_transforms.get(), 2);
+        assert!(fs::read_to_string(output).unwrap().contains(".page{background-color:blue;}"));
     }
 
     #[test]
