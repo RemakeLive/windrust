@@ -12,7 +12,7 @@
       "MANIFEST.json"
     ]
   },
-  "file_count": 351,
+  "file_count": 353,
   "files": [
     ".cargo/config.toml",
     ".gitattributes",
@@ -37,9 +37,9 @@
     "crates/windrust-cli/Cargo.toml",
     "crates/windrust-cli/src/main.rs",
     "crates/windrust-cli/tests/fixtures/basic.html",
-    "crates/windrust-cli/tests/fixtures/html-reference.html",
     "crates/windrust-cli/tests/fixtures/basic.tsx",
     "crates/windrust-cli/tests/fixtures/custom.json",
+    "crates/windrust-cli/tests/fixtures/html-reference.html",
     "crates/windrust-cli/tests/smoke.rs",
     "crates/windrust-compat/Cargo.toml",
     "crates/windrust-compat/src/lib.rs",
