@@ -1025,12 +1025,9 @@ fn hover_candidate(
     if let Some(class_list) = class_list_for_document(uri, source, position) {
         return word_at_position(source, position).map(|word| (word, Some(class_list)));
     }
-    // Template extractors also expose candidate spans for class directives and
-    // expression forms the interactive class-list preview does not support.
+    // Template extractors also expose candidate spans for embedded script helpers,
+    // class directives, and expression forms the interactive preview does not support.
     let FileKind::Framework(framework) = file_kind(uri.path()) else { return None };
-    if framework == Framework::Html {
-        return None;
-    }
     // Avoid parsing a whole template on arbitrary prose/identifier hovers. This
     // fallback recovers generated CSS for recognized but non-previewable forms.
     let token = word_at_position(source, position)?;
@@ -1832,6 +1829,20 @@ p-4`} />;"#,
             ("index.html", "<p>mystery</p>", "mystery", None),
             ("index.html", r#"<p title="mystery"></p>"#, "mystery", None),
             ("index.html", r#"<p title="flex"></p>"#, "flex", None),
+            ("index.html", "<p>flex</p>", "flex", None),
+            (
+                "index.html",
+                r#"<script>const styles = clsx("flex");</script>"#,
+                "flex",
+                Some("display:flex"),
+            ),
+            ("index.html", r#"<script>const title = "flex";</script>"#, "flex", None),
+            (
+                "index.html",
+                r#"<script type="text/plain">const styles = clsx("flex");</script>"#,
+                "flex",
+                None,
+            ),
             ("script.js", "const mystery = 0;", "mystery", None),
             ("script.js", r#"const title = "flex";"#, "flex", None),
             ("widget.astro", r#"<div class:list={['flex']}></div>"#, "flex", Some("display:flex")),
