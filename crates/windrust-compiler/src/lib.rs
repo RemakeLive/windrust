@@ -1250,7 +1250,17 @@ impl Compiler {
         span: Span,
     ) -> Result<Vec<windrust_css_ir::CssRule>, Diagnostic> {
         validate_composition_selector(raw, selector, &source, span)?;
+        self.compose_candidate_for_valid_selector(raw, selector, source, span)
+    }
 
+    #[allow(clippy::result_large_err)]
+    fn compose_candidate_for_valid_selector(
+        &mut self,
+        raw: &str,
+        selector: &str,
+        source: SourceId,
+        span: Span,
+    ) -> Result<Vec<windrust_css_ir::CssRule>, Diagnostic> {
         let candidate = parse(raw).map_err(|error| {
             apply_diagnostic(
                 "apply.invalid-syntax",
@@ -1322,8 +1332,18 @@ impl Compiler {
     pub fn compose(&mut self, input: CompositionInput<'_>) -> CompositionOutput {
         let mut rules = Vec::new();
         let mut diagnostics = Vec::new();
+        let selector_problem = composition_selector_problem(input.selector);
         for candidate in input.candidates {
-            match self.compose_candidate(
+            if let Some(problem) = selector_problem {
+                diagnostics.push(invalid_composition_selector(
+                    candidate.raw(),
+                    problem,
+                    input.source,
+                    candidate.span(),
+                ));
+                continue;
+            }
+            match self.compose_candidate_for_valid_selector(
                 candidate.raw(),
                 input.selector,
                 input.source.clone(),
@@ -2713,6 +2733,33 @@ fn browser_diagnostics(report: &BrowserSupportReport) -> Vec<Diagnostic> {
         .collect()
 }
 
+type CompositionSelectorProblem = (&'static str, &'static str);
+
+fn composition_selector_problem(selector: &str) -> Option<CompositionSelectorProblem> {
+    if selector.trim().is_empty() {
+        return Some(("an empty selector", "add @apply inside a style rule with a selector"));
+    }
+    if validate_selector(selector).is_err() {
+        return Some(("an unsafe selector", "use a valid CSS style-rule selector"));
+    }
+    None
+}
+
+fn invalid_composition_selector(
+    raw: &str,
+    (reason, help): CompositionSelectorProblem,
+    source: &SourceId,
+    span: Span,
+) -> Diagnostic {
+    apply_diagnostic(
+        "apply.invalid-selector",
+        format!("cannot compose `{raw}` into {reason}"),
+        source.clone(),
+        span,
+        Some(help),
+    )
+}
+
 #[allow(clippy::result_large_err)]
 fn validate_composition_selector(
     raw: &str,
@@ -2720,25 +2767,10 @@ fn validate_composition_selector(
     source: &SourceId,
     span: Span,
 ) -> Result<(), Diagnostic> {
-    if selector.trim().is_empty() {
-        return Err(apply_diagnostic(
-            "apply.invalid-selector",
-            format!("cannot compose `{raw}` into an empty selector"),
-            source.clone(),
-            span,
-            Some("add @apply inside a style rule with a selector"),
-        ));
+    match composition_selector_problem(selector) {
+        Some(problem) => Err(invalid_composition_selector(raw, problem, source, span)),
+        None => Ok(()),
     }
-    if validate_selector(selector).is_err() {
-        return Err(apply_diagnostic(
-            "apply.invalid-selector",
-            format!("cannot compose `{raw}` into an unsafe selector"),
-            source.clone(),
-            span,
-            Some("use a valid CSS style-rule selector"),
-        ));
-    }
-    Ok(())
 }
 
 fn apply_diagnostic(
@@ -4711,6 +4743,31 @@ mod tests {
             .expect_err("unsafe selector must be rejected");
 
         assert_eq!(error.code().as_str(), "apply.invalid-selector");
+    }
+
+    #[test]
+    fn batched_selector_errors_keep_each_candidate_span_and_message() {
+        let source = SourceId::new("styles.css");
+        let candidates = [
+            ApplyCandidate::new("p-4", Span::new(5, 8).expect("span is ordered")),
+            ApplyCandidate::new("flex", Span::new(9, 13).expect("span is ordered")),
+        ];
+        let mut compiler = Compiler::new(CompilerConfig::new());
+        for selector in ["", ".a;"] {
+            let output = compiler.compose(CompositionInput {
+                source: &source,
+                selector,
+                candidates: &candidates,
+            });
+            assert!(output.rules.is_empty());
+            assert_eq!(output.diagnostics.len(), candidates.len());
+            for (diagnostic, candidate) in output.diagnostics.iter().zip(&candidates) {
+                let single = compiler
+                    .compose_candidate(candidate.raw(), selector, source.clone(), candidate.span())
+                    .expect_err("the same selector fails individual validation");
+                assert_eq!(diagnostic, &single);
+            }
+        }
     }
 
     #[test]
