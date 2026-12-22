@@ -3202,7 +3202,7 @@ mod tests {
         let original = compiler.candidate_origins(&id).to_vec();
         assert_eq!(original.len(), 2);
         assert!(original.iter().all(|origin| origin.extraction_mode == ExtractionMode::Text));
-        compiler.build();
+        let _ = compiler.build();
         compiler.update_source(source.clone()).unwrap();
         assert_eq!(compiler.candidate_origins(&id), original);
         assert_eq!(compiler.build().stats().sources_scanned(), 0);
@@ -3249,7 +3249,7 @@ mod tests {
         assert!(origins
             .iter()
             .all(|origin| origin.extraction_mode == windrust_scanner::ExtractionMode::Text));
-        compiler.build();
+        let _ = compiler.build();
         budget.update(&mut compiler, source, None).unwrap();
         assert_eq!(compiler.candidate_origins(&id), origins);
         assert_eq!(compiler.build().stats().sources_scanned(), 0);
