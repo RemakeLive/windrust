@@ -2945,7 +2945,7 @@ mod tests {
             directives.sources,
             [SourceDirective::Path("../src".into()), SourceDirective::Inline("flex p-4".into())]
         );
-        assert_eq!(output.css().trim(), ".rule { color: red; }");
+        assert_eq!(output.css().trim(), ".rule{color:red;}");
     }
 
     #[test]
