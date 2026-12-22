@@ -34,23 +34,26 @@ pub fn merge_classes(input: &str, theme: &Theme, registry: &UtilityRegistry) -> 
 
     let classes =
         tokens.iter().map(|token| ClassDimensions::new(token, theme, registry)).collect::<Vec<_>>();
-    let mut covered_by_scope = HashMap::<String, HashSet<String>>::new();
+    let mut covered_by_scope = HashMap::<&str, ScopeCoverage<'_>>::new();
     let mut keep = vec![true; classes.len()];
 
     for index in (0..classes.len()).rev() {
         let Some(class) = classes[index].as_ref() else {
             continue;
         };
-        let covered = covered_by_scope.entry(class.scope.clone()).or_default();
+        let covered = covered_by_scope.entry(&class.scope).or_default();
         if class
             .outline_style_dimension
             .as_ref()
-            .is_some_and(|dimension| covered.contains(dimension))
+            .is_some_and(|dimension| covered.direct.contains(dimension.as_str()))
             || class.dimensions.iter().all(|dimension| dimension_covered(covered, dimension))
         {
             keep[index] = false;
         } else {
-            covered.extend(class.coverage.iter().cloned());
+            covered.direct.extend(class.coverage.iter().map(String::as_str));
+            if class.safe_cross_edge_source {
+                covered.cross_edges.extend(class.dimensions.iter().map(String::as_str));
+            }
         }
     }
 
@@ -62,12 +65,19 @@ pub fn merge_classes(input: &str, theme: &Theme, registry: &UtilityRegistry) -> 
         .join(" ")
 }
 
+#[derive(Default)]
+struct ScopeCoverage<'a> {
+    direct: HashSet<&'a str>,
+    cross_edges: HashSet<&'a str>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ClassDimensions {
     scope: String,
     dimensions: HashSet<String>,
     coverage: HashSet<String>,
     outline_style_dimension: Option<String>,
+    safe_cross_edge_source: bool,
 }
 
 impl ClassDimensions {
@@ -95,6 +105,18 @@ impl ClassDimensions {
             .map(|dimension| format!("{target}|{dimension}"))
             .collect();
         let mut coverage = dimensions.clone();
+        for declaration in resolved.declarations() {
+            add_physical_shorthand_coverage(&mut coverage, &target, declaration.property());
+        }
+        let safe_cross_edge_source = candidate.utility().arbitrary_property().is_none()
+            && !matches!(
+                candidate.utility().value(),
+                Some(
+                    ValueAst::Arbitrary { .. }
+                        | ValueAst::TypedArbitrary { .. }
+                        | ValueAst::CustomProperty { .. }
+                )
+            );
         if builtin_container {
             dimensions.insert("container-responsive-max-widths".to_owned());
             coverage.insert("container-responsive-max-widths".to_owned());
@@ -110,7 +132,7 @@ impl ClassDimensions {
             coverage.insert(format!("{target}|--tw-gradient-stops"));
             coverage.insert(format!("{target}|--tw-gradient-via-stops"));
         }
-        Some(Self { scope, dimensions, coverage, outline_style_dimension })
+        Some(Self { scope, dimensions, coverage, outline_style_dimension, safe_cross_edge_source })
     }
 }
 
@@ -169,8 +191,8 @@ fn outline_style_group(candidate: &CandidateAst<'_>) -> Option<&'static str> {
         _ => None,
     }
 }
-fn dimension_covered(covered: &HashSet<String>, dimension: &str) -> bool {
-    if covered.contains(dimension) {
+fn dimension_covered(covered: &ScopeCoverage<'_>, dimension: &str) -> bool {
+    if covered.direct.contains(dimension) {
         return true;
     }
     let Some((target, property)) = dimension.split_once('|') else { return false };
@@ -183,7 +205,9 @@ fn dimension_covered(covered: &HashSet<String>, dimension: &str) -> bool {
         ["inline-start", "inline-end", "block-start", "block-end"]
     };
     opposite.iter().all(|opposite_side| {
-        covered.contains(&format!("{target}|{}", edge_property(family, opposite_side, suffix)))
+        covered
+            .cross_edges
+            .contains(format!("{target}|{}", edge_property(family, opposite_side, suffix)).as_str())
     })
 }
 
@@ -230,6 +254,21 @@ fn edge_property(family: &str, side: &str, suffix: &str) -> String {
         format!("{family}-{side}")
     } else {
         format!("{family}-{side}-{suffix}")
+    }
+}
+
+// Preserve existing direct coverage from a single physical shorthand to logical edges.
+// Composite cross-edge coverage is separately gated on known utility values.
+fn add_physical_shorthand_coverage(coverage: &mut HashSet<String>, target: &str, property: &str) {
+    let (family, suffix) = match property {
+        "margin" | "padding" | "inset" | "scroll-margin" | "scroll-padding" => (property, ""),
+        "border-width" => ("border", "width"),
+        "border-style" => ("border", "style"),
+        "border-color" => ("border", "color"),
+        _ => return,
+    };
+    for side in ["inline-start", "inline-end", "block-start", "block-end"] {
+        coverage.insert(format!("{target}|{}", edge_property(family, side, suffix)));
     }
 }
 
@@ -492,13 +531,21 @@ mod tests {
             merge("[border-inline-start-width:1px] border-t-2 border-r-2 border-b-2 border-l-2"),
             "border-t-2 border-r-2 border-b-2 border-l-2"
         );
-        assert_eq!(
-            merge("p-4 [padding-inline:1rem] [padding-block:1rem]"),
-            "[padding-inline:1rem] [padding-block:1rem]"
-        );
+        assert_eq!(merge("scroll-m-4 scroll-mx-2 scroll-my-2"), "scroll-mx-2 scroll-my-2");
         assert_eq!(merge("ms-4 mx-2"), "ms-4 mx-2");
         assert_eq!(merge("p-4 [padding-inline:1rem]"), "p-4 [padding-inline:1rem]");
         assert_eq!(merge("hover:ms-4 my-2 mx-2"), "hover:ms-4 my-2 mx-2");
+    }
+
+    #[test]
+    fn arbitrary_composite_edges_do_not_claim_cross_domain_coverage() {
+        for input in [
+            "pt-4 [padding-inline:invalid] [padding-block:invalid]",
+            "ms-4 mx-[invalid] my-[invalid]",
+            "scroll-mt-4 scroll-mx-(--x) scroll-my-(--y)",
+        ] {
+            assert_eq!(merge(input), input);
+        }
     }
 
     #[test]
