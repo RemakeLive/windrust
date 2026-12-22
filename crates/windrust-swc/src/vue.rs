@@ -4,8 +4,8 @@ use std::ops::Range;
 use swc_common::{BytePos, Span};
 use swc_ecma_ast::{
     ArrowExpr, ArrowFunctionBody, BinaryOp, CallExpr, Callee, Class, Decl, Expr, ForHead, Function,
-    ImportSpecifier, Lit, MemberProp, ModuleDecl, ModuleItem, Pat, Program, Prop, PropName,
-    PropOrSpread, Stmt, TsModuleDecl, VarDecl, VarDeclKind, VarDeclOrExpr,
+    ImportSpecifier, Lit, MemberProp, ModuleDecl, ModuleItem, ObjectPatProp, Pat, Program, Prop,
+    PropName, PropOrSpread, Stmt, TsModuleDecl, VarDecl, VarDeclKind, VarDeclOrExpr,
 };
 
 use swc_ecma_visit::{Visit, VisitWith};
@@ -134,9 +134,10 @@ fn extract_vue_setup_impl<'s, 'b>(
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Binding<'a> {
     Value(&'a Expr),
+    Destructured(&'a Expr, Box<[&'a str]>),
     Function(&'a Function),
 }
 
@@ -144,14 +145,14 @@ enum Binding<'a> {
 enum Usage<'a> {
     Value,
     Call,
-    Property(&'a str),
+    Property(&'a [&'a str]),
 }
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 enum VisitKind {
     Value,
     Call,
-    Property(Box<str>),
+    Property(Box<[Box<str>]>),
 }
 
 struct Resolver<'a> {
@@ -324,10 +325,8 @@ impl<'s> Resolver<'s> {
                 self.resolve(identifier.sym.as_ref(), Usage::Value, depth + 1)
             }
             Expr::Member(member) => {
-                if let (Expr::Ident(object), Some(property)) =
-                    (member.obj.as_ref(), member_name(&member.prop))
-                {
-                    self.resolve(object.sym.as_ref(), Usage::Property(property), depth + 1);
+                if let Some(property) = member_name(&member.prop) {
+                    self.visit_property(&member.obj, &[property], depth + 1, from_script);
                 }
             }
             Expr::Call(call) => {
@@ -363,11 +362,14 @@ impl<'s> Resolver<'s> {
         if depth >= MAX_STATIC_DEPTH || self.is_local(name) {
             return;
         }
-        let Some((&name, &binding)) = self.declarations.get_key_value(name) else { return };
+        let Some((&name, binding)) = self.declarations.get_key_value(name) else { return };
+        let binding = binding.clone();
         let kind = match usage {
             Usage::Value => VisitKind::Value,
             Usage::Call => VisitKind::Call,
-            Usage::Property(property) => VisitKind::Property(property.into()),
+            Usage::Property(path) => {
+                VisitKind::Property(path.iter().map(|name| (*name).into()).collect())
+            }
         };
         // Stop cycles and duplicate expansion, but revisit a binding reached by a shorter
         // path because more of its descendants then fit within the depth limit.
@@ -386,29 +388,46 @@ impl<'s> Resolver<'s> {
             (Binding::Value(value), Usage::Property(property)) => {
                 self.visit_property(value, property, depth, true);
             }
+            (Binding::Destructured(value, path), Usage::Value) => {
+                self.visit_property(value, &path, depth, true);
+            }
+            (Binding::Destructured(value, path), Usage::Property(rest)) => {
+                let joined = join_paths(&path, rest);
+                self.visit_property(value, &joined, depth, true);
+            }
             _ => {}
         }
         self.local_scopes = caller;
     }
 
-    fn visit_property(&mut self, value: &Expr, name: &str, depth: usize, from_script: bool) {
-        if depth >= MAX_STATIC_DEPTH {
+    fn visit_property(&mut self, value: &Expr, path: &[&str], depth: usize, from_script: bool) {
+        if depth >= MAX_STATIC_DEPTH || path.len() > MAX_STATIC_DEPTH - depth {
             return;
         }
+        let Some((&name, rest)) = path.split_first() else {
+            self.visit(value, depth, from_script);
+            return;
+        };
         match value {
             Expr::Ident(alias) => {
-                self.resolve(alias.sym.as_ref(), Usage::Property(name), depth + 1)
+                self.resolve(alias.sym.as_ref(), Usage::Property(path), depth + 1)
             }
-            Expr::Paren(value) => self.visit_property(&value.expr, name, depth + 1, from_script),
-            Expr::TsAs(value) => self.visit_property(&value.expr, name, depth + 1, from_script),
+            Expr::Member(member) => {
+                if let Some(previous) = member_name(&member.prop) {
+                    let joined = join_paths(&[previous], path);
+                    self.visit_property(&member.obj, &joined, depth + 1, from_script);
+                }
+            }
+            Expr::Paren(value) => self.visit_property(&value.expr, path, depth + 1, from_script),
+            Expr::TsAs(value) => self.visit_property(&value.expr, path, depth + 1, from_script),
             Expr::TsConstAssertion(value) => {
-                self.visit_property(&value.expr, name, depth + 1, from_script)
+                self.visit_property(&value.expr, path, depth + 1, from_script)
             }
             Expr::TsSatisfies(value) => {
-                self.visit_property(&value.expr, name, depth + 1, from_script)
+                self.visit_property(&value.expr, path, depth + 1, from_script)
             }
             Expr::TsNonNull(value) => {
-                self.visit_property(&value.expr, name, depth + 1, from_script)
+                self.visit_property(&value.expr, path, depth + 1, from_script)
             }
             Expr::Call(call) => {
                 let helper = self.vue_helper(call).map(str::to_owned);
@@ -416,24 +435,24 @@ impl<'s> Resolver<'s> {
                     return;
                 };
                 match helper.as_deref() {
-                    Some("toRef") if name == "value" => {
+                    Some("toRef") if name == "value" && rest.is_empty() => {
                         self.visit_to_ref(call, depth + 1, from_script);
                     }
-                    Some("computed") if name == "value" => {
+                    Some("computed") if name == "value" && rest.is_empty() => {
                         self.visit_computed(&argument.expr, depth + 1, from_script)
                     }
                     Some("ref" | "shallowRef") if name == "value" => {
-                        self.visit(&argument.expr, depth + 1, from_script)
+                        self.visit_property(&argument.expr, rest, depth + 1, from_script)
                     }
                     Some("unref") => {
                         if let Some(inner) = self.ref_inner(&argument.expr, depth + 1) {
-                            self.visit_property(inner, name, depth + 1, from_script);
+                            self.visit_property(inner, path, depth + 1, from_script);
                         } else {
-                            self.visit_property(&argument.expr, name, depth + 1, from_script);
+                            self.visit_property(&argument.expr, path, depth + 1, from_script);
                         }
                     }
                     Some("reactive" | "shallowReactive" | "readonly" | "shallowReadonly") => {
-                        self.visit_property(&argument.expr, name, depth + 1, from_script)
+                        self.visit_property(&argument.expr, path, depth + 1, from_script)
                     }
                     _ => {}
                 }
@@ -443,16 +462,23 @@ impl<'s> Resolver<'s> {
                     let PropOrSpread::Prop(property) = property else { continue };
                     match property.as_ref() {
                         Prop::KeyValue(property) if property_name(&property.key) == Some(name) => {
-                            self.visit(&property.value, depth + 1, from_script);
+                            self.visit_property(&property.value, rest, depth + 1, from_script);
                         }
                         Prop::Shorthand(identifier) if identifier.sym.as_ref() == name => {
-                            self.resolve(name, Usage::Value, depth + 1);
+                            let usage =
+                                if rest.is_empty() { Usage::Value } else { Usage::Property(rest) };
+                            self.resolve(name, usage, depth + 1);
+                        }
+                        Prop::Getter(property)
+                            if rest.is_empty() && property_name(&property.key) == Some(name) =>
+                        {
+                            self.visit_function(&property.function, depth + 1, from_script);
                         }
                         _ => {}
                     }
                 }
             }
-            _ if name == "value" => self.visit(value, depth + 1, from_script),
+            _ if name == "value" && rest.is_empty() => self.visit(value, depth + 1, from_script),
             _ => {}
         }
     }
@@ -466,9 +492,9 @@ impl<'s> Resolver<'s> {
         }
         match value {
             Expr::Ident(identifier) if !self.is_local(identifier.sym.as_ref()) => {
-                match self.declarations.get(identifier.sym.as_ref()).copied()? {
+                match self.declarations.get(identifier.sym.as_ref())? {
                     Binding::Value(value) => self.ref_inner(value, depth + 1),
-                    Binding::Function(_) => None,
+                    Binding::Function(_) | Binding::Destructured(..) => None,
                 }
             }
             Expr::Paren(value) => self.ref_inner(&value.expr, depth + 1),
@@ -498,7 +524,7 @@ impl<'s> Resolver<'s> {
                 }
             })
         {
-            self.visit_property(&argument.expr, key, depth + 1, from_script);
+            self.visit_property(&argument.expr, &[key], depth + 1, from_script);
         }
     }
 
@@ -837,17 +863,69 @@ fn property_name(property: &PropName) -> Option<&str> {
     }
 }
 
+fn join_paths<'a>(first: &[&'a str], second: &[&'a str]) -> Vec<&'a str> {
+    first.iter().chain(second).copied().collect()
+}
+
+fn record_declaration<'a>(
+    pattern: &'a Pat,
+    initializer: &'a Expr,
+    path: &mut Vec<&'a str>,
+    declarations: &mut BTreeMap<&'a str, Binding<'a>>,
+) {
+    if path.len() >= MAX_STATIC_DEPTH {
+        return;
+    }
+    match pattern {
+        Pat::Ident(identifier) => {
+            let binding = if path.is_empty() {
+                Binding::Value(initializer)
+            } else {
+                Binding::Destructured(initializer, path.clone().into_boxed_slice())
+            };
+            declarations.insert(identifier.id.sym.as_ref(), binding);
+        }
+        Pat::Object(object) => {
+            for property in &object.props {
+                match property {
+                    ObjectPatProp::KeyValue(property) => {
+                        if let Some(name) = property_name(&property.key) {
+                            path.push(name);
+                            record_declaration(&property.value, initializer, path, declarations);
+                            path.pop();
+                        }
+                    }
+                    ObjectPatProp::Assign(property) => {
+                        let name = property.key.id.sym.as_ref();
+                        path.push(name);
+                        declarations.insert(
+                            name,
+                            Binding::Destructured(initializer, path.clone().into_boxed_slice()),
+                        );
+                        path.pop();
+                    }
+                    ObjectPatProp::Rest(_) => {}
+                }
+            }
+        }
+        Pat::Assign(pattern) => record_declaration(&pattern.left, initializer, path, declarations),
+        _ => {}
+    }
+}
+
 fn declarations(program: &Program) -> BTreeMap<&str, Binding<'_>> {
     let mut declarations = BTreeMap::new();
     for statement in top_level_statements(program) {
         match statement {
             Stmt::Decl(Decl::Var(declaration)) => {
                 for binding in &declaration.decls {
-                    if let (Pat::Ident(identifier), Some(initializer)) =
-                        (&binding.name, &binding.init)
-                    {
-                        declarations
-                            .insert(identifier.id.sym.as_ref(), Binding::Value(initializer));
+                    if let Some(initializer) = &binding.init {
+                        record_declaration(
+                            &binding.name,
+                            initializer,
+                            &mut Vec::new(),
+                            &mut declarations,
+                        );
                     }
                 }
             }
@@ -1019,6 +1097,45 @@ mod tests {
         .unwrap();
         let values = ranges.iter().map(|range| &script[range.clone()]).collect::<Vec<_>>();
         assert_eq!(values, ["flex", "grid", "p-4", "m-2"]);
+    }
+
+    #[test]
+    fn resolves_only_selected_paths_through_vue_objects_and_destructuring() {
+        let script = r#"
+            const source = reactive({
+                selected: 'p-4',
+                nested: { available: 'm-2', ignored: 'm-99' },
+                get computedClass() { const ignored = 'gap-99'; return 'gap-2'; },
+                ignored() { return 'p-99'; },
+            });
+            const {selected, nested: {available: renamed}, computedClass: alias} = source;
+            const {nested: object} = source;
+            const nested = source.nested;
+            const wrapped = ref(source.computedClass);
+            const cyclic = reactive({nested: cyclic});
+        "#;
+        for (binding, expected) in [
+            ("selected", "p-4"),
+            ("renamed", "m-2"),
+            ("alias", "gap-2"),
+            ("object.available", "m-2"),
+            ("nested.available", "m-2"),
+            ("source.nested['available']", "m-2"),
+            ("wrapped", "gap-2"),
+        ] {
+            let ranges = vue_class_literal_ranges(script, [binding]).unwrap();
+            assert_eq!(
+                ranges.iter().map(|range| &script[range.clone()]).collect::<Vec<_>>(),
+                [expected],
+                "{binding}"
+            );
+        }
+        assert!(vue_class_literal_ranges(
+            script,
+            ["[source.ignored, source.nested[dynamic], cyclic.nested.missing]"]
+        )
+        .unwrap()
+        .is_empty());
     }
 
     #[test]
