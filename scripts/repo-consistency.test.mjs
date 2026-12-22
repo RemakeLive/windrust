@@ -264,6 +264,10 @@ test("release-tag validation gates CI jobs without failing non-tag refs", () => 
     assert.match(section(job), /^    needs: release-tag$/m, `${job} waits for release-tag`);
   }
   assert.match(section("bun"), /^    needs: \[release-tag, native-linux\]$/m);
+  const tagPushOnly = /^    if: github\.event_name == 'push' && github\.ref_type == 'tag'$/m;
+  assert.match(section("native-macos"), tagPushOnly, "ordinary CI does not request a macOS runner");
+  assert.match(section("native-macos"), /^    uses: \.\/\.github\/workflows\/macos-smoke\.yml$/m);
+  assert.match(section("native-package"), tagPushOnly, "full package assembly requires a tag");
   assert.match(section("native-package"), /^    needs: \[native-linux, native-smoke, native-macos, wasm\]$/m);
   const publishNeeds = workflow.match(/  publish-release:[\s\S]*?^    needs: \[([^\]]+)\]$/m)?.[1] ?? "";
   for (const job of ["release-tag", "rust-stable", "rust-package", "rust-msrv", "javascript", "bun", "wasm", "native-package", "license-validation"]) {
@@ -275,7 +279,9 @@ test("native smoke keeps both macOS architectures and shares the verified Linux 
   const workflow = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
   const action = readFileSync(join(root, ".github/actions/native-smoke/action.yml"), "utf8");
   const section = (job) => workflow.match(new RegExp(`\\n  ${job}:\\n([\\s\\S]*?)(?=\\n  [a-z0-9-]+:|$)`))?.[1] ?? "";
-  const mac = section("native-macos");
+  const mac = readFileSync(join(root, ".github/workflows/macos-smoke.yml"), "utf8").replaceAll("\r\n", "\n");
+  assert.match(mac, /^on:\n  workflow_dispatch:\n  workflow_call:\n/m, "manual and release use the same smoke workflow");
+  assert.doesNotMatch(mac, /pull_request|^  push:|attestations:|contents: write/m);
   assert.match(mac, /runs-on: macos-26/);
   assert.match(mac, /target: aarch64-apple-darwin\n          node-arch: arm64\n          binary: windrust-napi\.darwin-arm64\.node/);
   assert.match(mac, /target: x86_64-apple-darwin\n          node-arch: x64\n          binary: windrust-napi\.darwin-x64\.node/);
@@ -289,6 +295,7 @@ test("native smoke keeps both macOS architectures and shares the verified Linux 
   assert.ok(action.includes("path: packages/windrust-napi/${{ inputs.binary }}"));
   assert.doesNotMatch(section("bun"), /build:native/);
   assert.match(section("bun"), /name: windrust-native-x86_64-unknown-linux-gnu/);
+  assert.match(section("bun"), /npm run smoke:packed-bun -- --built-native/);
   assert.match(section("rust-package"), /forge package --locked --workspace/);
   assert.doesNotMatch(section("rust-package"), /--no-verify/);
   const stable = section("rust-stable");

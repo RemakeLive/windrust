@@ -357,6 +357,8 @@ jobs:
         run: test -s packages/windrust-napi/windrust-napi.linux-x64-gnu.node
       - name: Build JavaScript adapters
         run: bun run build
+      - name: Smoke test packed Bun adapter with the Linux binding
+        run: npm run smoke:packed-bun -- --built-native
       - name: Cache Bun package downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -444,35 +446,14 @@ jobs:
           binary: windrust-napi.win32-x64-msvc.node
 
   native-macos:
-    name: Native macOS ARM64 and x64 smoke
+    name: Validate both macOS artifacts for release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: release-tag
-    timeout-minutes: 45
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Prepare Apple Silicon and Rosetta
-        shell: bash
-        run: |
-          test "$(uname -m)" = arm64
-          arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
-          sw_vers
-          xcodebuild -version
-      - uses: ./.github/actions/forge
-        with:
-          target: x86_64-apple-darwin
-      - uses: ./.github/actions/native-smoke
-        with:
-          target: aarch64-apple-darwin
-          node-arch: arm64
-          binary: windrust-napi.darwin-arm64.node
-      - uses: ./.github/actions/native-smoke
-        with:
-          target: x86_64-apple-darwin
-          node-arch: x64
-          binary: windrust-napi.darwin-x64.node
+    uses: ./.github/workflows/macos-smoke.yml
 
   native-package:
     name: Assemble npm release packages
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [native-linux, native-smoke, native-macos, wasm]
     runs-on: ubuntu-latest
     timeout-minutes: 45

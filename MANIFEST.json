@@ -12,7 +12,7 @@
       "MANIFEST.json"
     ]
   },
-  "file_count": 354,
+  "file_count": 355,
   "files": [
     ".cargo/config.toml",
     ".gitattributes",
@@ -22,6 +22,7 @@
     ".github/actions/native-smoke/action.yml",
     ".github/workflows/ci.yml",
     ".github/workflows/docs.yml",
+    ".github/workflows/macos-smoke.yml",
     ".github/workflows/pages.yml",
     ".gitignore",
     "AGENTS.md",

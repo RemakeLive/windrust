@@ -25,7 +25,18 @@ Formatting uses the toolchain's rustfmt directly.
 Linux builds its native binding once and the Bun suite uses that verified artifact.
 The macOS 26 Apple Silicon runner builds both macOS targets and tests the matching
 Node architecture (Intel through Rosetta), installing architecture-appropriate npm
-dependencies separately. Both target artifacts remain required for release assembly.
+dependencies separately. Ordinary pull requests and main-branch pushes do not queue
+macOS or assemble all four platform packages. They still run the Linux, Windows,
+Bun, WASM, and other independent checks.
+
+For macOS validation before a release, run **Native macOS smoke** from GitHub Actions
+or use `gh workflow run macos-smoke.yml --ref <branch>` once the workflow is on the
+default branch. Choose the branch you want to test. See [#339](https://github.com/RemakeLive/windrust/issues/339)
+for manual macOS validation. A manual run does not publish a release or supply its artifacts.
+
+On a version-tag push, CI requires the release-tag checks and runs the same macOS
+workflow. Release assembly and attestation still require fresh, verified artifacts
+for both macOS targets from that tag's CI run, along with Linux, Windows, and WASM.
 
 To reproduce the independent checks with the same Rust version as Forge, run these
 commands from a clean checkout.
