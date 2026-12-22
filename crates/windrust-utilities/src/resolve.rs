@@ -1144,7 +1144,7 @@ pub fn resolve(
                 }
             } else {
                 // Widths are axis-specific (divide-x / divide-y); they cannot
-                // be rendered as a border color. Dynamic colors need a color hint.
+                // be rendered as a border color.
                 if untyped_divide_value_is_width(value) {
                     return Err(UtilityError::new(
                         UtilityErrorKind::InvalidValue,
