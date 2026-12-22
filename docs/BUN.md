@@ -58,6 +58,7 @@ Run `bun run build.ts` in this directory. Look for `.flex`, `.p-4`, and `.button
 in the CSS emitted under `dist/`. The first two rules come from the HTML and the
 button rule comes from `app.css`. If you change the virtual name with
 `windrust({ specifier: "utilities" })`, change the HTML link to `href="utilities"` too.
+Blank specifiers are rejected.
 
 ## Develop with hot reload
 
@@ -108,9 +109,19 @@ export default windrust({
   last successful bundle. Fix the reported error and save again. Warnings are logged
   without failing the build.
 - If CSS remains after removing an import, check for another reference. The plugin
-  only drops unreachable modules when it can trace the graph. Missing entrypoints
-  or imports resolved by other plugins can prevent that check. Run a fresh build
-  to confirm the result.
+  drops deleted files when Bun reloads the virtual CSS, even if Bun does not report
+  entrypoints. To prune existing but unreachable files in serve mode, pass the full
+  route entrypoint list, for
+  example `windrust({ serveEntrypoints: ["./index.html", "./about.html"] })`. Paths
+  are resolved from the process working directory. Bun's own build entrypoints take
+  precedence. The plugin retains existing sources if it cannot trace a complete
+  graph, for example when a dependency's loader is owned by another plugin.
+  If a Bun HMR update rebuilds only a script and does not reload virtual CSS,
+  the browser still receives Bun's cached CSS until a fresh build.
+- Authored CSS can use `@apply`. Stylesheet `@plugin` and `@source` directives fail
+  with diagnostics rather than doing nothing. Merge declarative plugin definitions
+  into the compiler config and import source files for discovery, or use the CLI
+  for those stylesheet directives.
 
 For a full application, see the [Bun and Preact gallery](https://github.com/RemakeLive/windrust/tree/main/examples/bun).
 The [adapter reference](./ADAPTERS.md) describes the build hooks. For direct compiler

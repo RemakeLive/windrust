@@ -1,9 +1,10 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createCompiler,
   formatDiagnostic as formatCompilerDiagnostic,
+  unsupportedStylesheetDirectives,
   validateCompilerOptions,
   type BuildResult,
   type Compiler,
@@ -23,6 +24,8 @@ const CSS_FILTER = /\.css$/i;
 export interface WindRustBunOptions extends CompilerOptions {
   /** The module specifier used by `<link rel="stylesheet" href="...">`. */
   readonly specifier?: string;
+  /** Explicit route entrypoints to trace when Bun serve omits its entrypoints. */
+  readonly serveEntrypoints?: readonly string[];
   /** Print build lifecycle and HMR recovery details to the Bun console. */
   readonly debug?: boolean;
 }
@@ -39,6 +42,7 @@ export function windrust(options: WindRustBunOptions = {}): BunPlugin {
   const specifiers = options.specifier === undefined ? [DEFAULT_SPECIFIER, "utilitycss"] : [options.specifier];
   const specifierFilter = new RegExp(`^(?:${specifiers.map(escapeRegExp).join("|")})$`);
   const virtualSpecifiers = new Set(specifiers);
+  const serveEntrypoints = options.serveEntrypoints ? [...options.serveEntrypoints] : undefined;
   let compiler: Compiler | undefined;
   let buildNumber = 0;
   let lastSuccessfulBuild = 0;
@@ -55,13 +59,18 @@ export function windrust(options: WindRustBunOptions = {}): BunPlugin {
     });
   };
 
+  const forgetSource = (id: string): void => {
+    moduleSources.delete(id);
+    moduleImports.delete(id);
+    compiler?.removeSource(id);
+  };
+
   const pruneSourceGraph = (entrypoints: readonly string[] | undefined): void => {
-    // Bun's serve/static lifecycle may omit bundler entrypoints. In that mode the live
-    // graph is authoritative and there is no safe root set from which to prune.
-    if (!entrypoints?.length) {
+    const knownRoots = entrypoints?.length ? entrypoints : serveEntrypoints;
+    if (!knownRoots?.length) {
       return;
     }
-    const roots = entrypoints
+    const roots = knownRoots
       .map((entrypoint) => {
         try {
           return normalizeModuleId(Bun.resolveSync(entrypoint, process.cwd()));
@@ -74,16 +83,18 @@ export function windrust(options: WindRustBunOptions = {}): BunPlugin {
       // safely prove that any retained source is unreachable.
       return;
     }
-    const reachable = reachableModules(moduleImports, [...roots, ...observedThisBuild], virtualSpecifiers);
+    // Bun.build may have plugin-provided entries beyond its original roots.
+    // Serve's onStart hook need not run again, so its observed set can retain
+    // old routes. The explicitly supplied serve paths are authoritative there.
+    const liveRoots = entrypoints?.length ? [...roots, ...observedThisBuild] : roots;
+    const reachable = reachableModules(moduleImports, liveRoots, virtualSpecifiers);
     if (!reachable) {
       // A reachable module may have dependencies known only to Bun or another plugin.
       return;
     }
     for (const id of moduleSources.keys()) {
       if (!reachable.has(id)) {
-        moduleSources.delete(id);
-        moduleImports.delete(id);
-        compiler?.removeSource(id);
+        forgetSource(id);
       }
     }
   };
@@ -128,7 +139,9 @@ export function windrust(options: WindRustBunOptions = {}): BunPlugin {
         const sourceId = normalizeModuleId(path);
         const source = await Bun.file(path).text();
         const result: StylesheetResult = requireCompiler().transformStylesheet(sourceId, source, path);
-        reportDiagnostics(result, (diagnosticSource) => {
+        reportDiagnostics({
+          diagnostics: [...result.diagnostics, ...unsupportedStylesheetDirectives(result, path)]
+        }, (diagnosticSource) => {
           return diagnosticSource && normalizeModuleId(diagnosticSource) === sourceId ? source : undefined;
         });
         return { contents: result.css, loader: "css" };
@@ -153,6 +166,13 @@ export function windrust(options: WindRustBunOptions = {}): BunPlugin {
 
       build.onLoad({ filter: /^generated\.css$/, namespace: VIRTUAL_NAMESPACE }, async ({ defer }) => {
         await defer();
+        if (!build.config.entrypoints?.length) {
+          // On serve rebuilds Bun can skip onStart and cache live routes.
+          // Drop only deleted files unless an explicit route list is available.
+          for (const id of moduleSources.keys()) {
+            if (isMissingFile(id)) forgetSource(id);
+          }
+        }
         pruneSourceGraph(build.config.entrypoints);
         const result = requireCompiler().build();
         reportDiagnostics(result, (diagnosticSource) => {
@@ -336,6 +356,17 @@ function normalizeModuleId(id: string): string {
   return normalized;
 }
 
+function isMissingFile(id: string): boolean {
+  try {
+    statSync(id);
+    return false;
+  } catch (error) {
+    // Permission and transient I/O errors are not proof of deletion.
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR";
+  }
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -425,8 +456,13 @@ function reachableModules(
   const pending = [...roots];
   while (pending.length > 0) {
     const current = pending.pop();
-    if (!current || reachable.has(current) || !imports.has(current)) {
+    if (!current || reachable.has(current)) {
       continue;
+    }
+    if (!imports.has(current)) {
+      // A loader can expose more modules than the adapter observed. We cannot
+      // prove that retained sources behind this dependency are unreachable.
+      return undefined;
     }
     reachable.add(current);
     const specifiers = imports.get(current);
@@ -452,7 +488,8 @@ function reachableModules(
             continue;
           }
         }
-        pending.push(dependency);
+        // A stylesheet or ordinary asset is not a class-source module.
+        if (!STATIC_RESOURCE_PATTERN.test(dependency)) pending.push(dependency);
       } catch {
         // Keep retained CSS when aliases or plugins make the reachable graph incomplete.
         return undefined;

@@ -120,7 +120,7 @@ export function validateCompilerOptions(
   const common = ["pretty", "config", "browserTarget"];
   const extra = adapter === "wasm" ? ["moduleSource"] : ["native"];
   if (adapter === "vite") extra.push("virtualModuleId", "include");
-  if (adapter === "bun") extra.push("specifier", "debug");
+  if (adapter === "bun") extra.push("specifier", "serveEntrypoints", "debug");
   const unexpected = Object.keys(options).find(key => !common.includes(key) && !extra.includes(key));
   if (unexpected !== undefined) {
     const label = adapter === "wasm" ? "WASM" : adapter;
@@ -150,12 +150,21 @@ export function validateCompilerOptions(
   if (options.include !== undefined && !arrayOf(options.include, isRegExp)) {
     throw new TypeError("Vite include must be an array of regular expressions");
   }
-  if (options.specifier !== undefined && typeof options.specifier !== "string") {
-    throw new TypeError("Bun specifier must be a string");
+  if (options.specifier !== undefined && !nonBlank(options.specifier)) {
+    throw new TypeError("Bun specifier must be a non-empty string");
+  }
+  if (options.serveEntrypoints !== undefined
+    && (!Array.isArray(options.serveEntrypoints) || options.serveEntrypoints.length === 0
+      || !arrayOf(options.serveEntrypoints, nonBlank))) {
+    throw new TypeError("Bun serveEntrypoints must be a non-empty array of paths");
   }
   if (options.debug !== undefined && typeof options.debug !== "boolean") {
     throw new TypeError("Bun debug must be a boolean");
   }
+}
+
+function nonBlank(value: unknown): value is string {
+  return typeof value === "string" && value.trim() !== "";
 }
 
 function requiredNumber(value: unknown): number {

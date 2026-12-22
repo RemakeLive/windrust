@@ -69,6 +69,28 @@ export interface SourceDirective {
   readonly value: string;
 }
 
+/** Errors for build adapters that do not execute stylesheet build directives. */
+export function unsupportedStylesheetDirectives(
+  result: Pick<StylesheetResult, "plugins" | "sources">, source: string
+): Diagnostic[] {
+  const diagnostics: Diagnostic[] = [];
+  if (result.plugins.length > 0) diagnostics.push({
+    severity: "error",
+    code: "stylesheet.unsupported-plugin",
+    message: "@plugin in stylesheets is not supported by this adapter",
+    source,
+    help: "Merge the plugin's declarative definitions into the adapter's config option, or use the WindRust CLI."
+  });
+  if (result.sources.length > 0) diagnostics.push({
+    severity: "error",
+    code: "stylesheet.unsupported-source",
+    message: "@source in stylesheets is not supported by this adapter",
+    source,
+    help: "Register utilities through the host module graph or use the WindRust CLI."
+  });
+  return diagnostics;
+}
+
 /**
  * JSON-compatible payloads from the compiler bindings. The documented keys here
  * match the existing compiler schema, including its snake_case fields.

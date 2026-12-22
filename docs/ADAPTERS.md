@@ -88,7 +88,9 @@ The plugin MUST:
 - fail builds for compiler errors and expose warnings with their structured source information;
 - support opt-in `debug` lifecycle logs that identify failed HMR rebuilds and the retained
   last-successful bundle, with source locations where source text is available;
-- regenerate CSS from the current module graph so deleted modules cannot leave stale utilities;
+- drop deleted sources and remove existing unreachable ones when generating CSS and the graph
+  can be traced from Bun's entrypoints or explicit `serveEntrypoints`; retain existing sources if
+  a loader makes the graph incomplete;
 - transform imported `.css` files through the native stylesheet API and report `@apply` diagnostics;
 - rely on `Bun.serve({ development: { hmr: true } })` for frontend graph/HMR behavior in development;
 - avoid writing development CSS to disk and avoid an adapter-owned watcher.

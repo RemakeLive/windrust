@@ -12,10 +12,15 @@ test("validates Bun options before lazy compiler creation", () => {
   class Native { constructor() { constructed++; } }
   for (const options of [
     null, [], { native: Native, specifier: 1 }, { native: Native, debug: "yes" },
-    { native: Native, config: null }, { native: Native, extractionMode: "ast" }
+    { native: Native, config: null }, { native: Native, extractionMode: "ast" },
+    { native: Native, serveEntrypoints: [] }, { native: Native, serveEntrypoints: [" "] },
+    { native: Native, serveEntrypoints: "index.html" }
   ]) assert.throws(() => windrust(options as never));
+  for (const specifier of ["", "  "]) {
+    assert.throws(() => windrust({ native: Native as never, specifier }), /specifier must be a non-empty string/);
+  }
   assert.equal(constructed, 0);
-  windrust({ native: Native as never, specifier: "virtual:css", debug: false });
+  windrust({ native: Native as never, specifier: "virtual:css", debug: false, serveEntrypoints: ["index.html"] });
   assert.equal(constructed, 0);
 });
 
@@ -351,6 +356,33 @@ test("transforms imported CSS through the stylesheet API", async () => {
   }
 });
 
+test("rejects unsupported stylesheet build directives with actionable diagnostics", async () => {
+  const root = await makeProject({
+    "app.css": '@plugin "./theme.json"; @source "./templates"; @source inline("flex");'
+  });
+  class DirectiveCompiler extends FakeNativeCompiler {
+    override transformStylesheet(_id: string, _source: string) {
+      return {
+        css: "", diagnostics: [],
+        plugins: ["./theme.json"],
+        sources: [{ kind: "path", value: "./templates" }, { kind: "inline", value: "flex" }]
+      };
+    }
+  }
+  try {
+    const hooks = captureHooks(windrust({ native: DirectiveCompiler }));
+    await hooks.start();
+    await assert.rejects(async () => hooks.load(join(root, "app.css"), "file"), (error: Error) => {
+      assert.match(error.message, /app\.css: @plugin.*stylesheet\.unsupported-plugin/);
+      assert.match(error.message, /app\.css: @source.*stylesheet\.unsupported-source/);
+      assert.match(error.message, /use the WindRust CLI/);
+      return true;
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("updates imported CSS during an incremental development build", async () => {
   const root = await makeProject({
     "entry.ts": 'import "./app.css"; import "windrust";',
@@ -609,6 +641,84 @@ test("retains cached modules reached through compact imports and re-exports", as
     const css = await hooks.css();
     assert.match(css, /\.flex\{/);
     assert.doesNotMatch(css, /\.p-8\{/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("retains sources behind an unobserved intermediate dependency", async () => {
+  const root = await makeProject({
+    "entry.ts": 'import "./middle.ts"; import "windrust";',
+    "middle.ts": 'import "./leaf.ts";',
+    "leaf.ts": 'export const utilities = "p-8";'
+  });
+  try {
+    const entry = join(root, "entry.ts");
+    const hooks = captureHooks(windrust({ native: FakeNativeCompiler }), [entry]);
+    await hooks.start();
+    await hooks.load(entry, "file");
+    // A previous build loaded the leaf through an intermediate handled by another plugin.
+    await hooks.load(join(root, "leaf.ts"), "file");
+    assert.match(await hooks.css(), /[.]p-8[{]/);
+
+    await hooks.start();
+    await hooks.load(entry, "file");
+    assert.match(await hooks.css(), /[.]p-8[{]/);
+
+    await writeFile(entry, 'import "windrust";');
+    await hooks.start();
+    await hooks.load(entry, "file");
+    assert.doesNotMatch(await hooks.css(), /[.]p-8[{]/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("retains live cached routes while pruning deleted sources with no entrypoints", async () => {
+  const root = await makeProject({
+    "cached.ts": 'export const utilities = "p-4";',
+    "deleted.ts": 'export const utilities = "p-8";'
+  });
+  try {
+    const cached = join(root, "cached.ts");
+    const deleted = join(root, "deleted.ts");
+    const hooks = captureHooks(windrust({ native: FakeNativeCompiler }));
+    await hooks.start();
+    await hooks.load(cached, "file");
+    await hooks.load(deleted, "file");
+    assert.match(await hooks.css(), /[.]p-8[{]/);
+
+    await rm(deleted);
+    // Serve HMR can skip onStart and not replay the unaffected route.
+    const rebuilt = await hooks.css();
+    assert.match(rebuilt, /[.]p-4[{]/);
+    assert.doesNotMatch(rebuilt, /[.]p-8[{]/);
+
+    await writeFile(deleted, 'export const utilities = "flex";');
+    await hooks.load(deleted, "file");
+    assert.match(await hooks.css(), /[.]flex[{]/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("prunes existing unreachable modules from declared serve entrypoints", async () => {
+  const root = await makeProject({
+    "entry.ts": 'import "./old.ts"; import "windrust";',
+    "old.ts": 'export const utilities = "p-8";'
+  });
+  try {
+    const entry = join(root, "entry.ts");
+    const hooks = captureHooks(windrust({ native: FakeNativeCompiler, serveEntrypoints: [entry] }));
+    await hooks.start();
+    await hooks.load(entry, "file");
+    await hooks.load(join(root, "old.ts"), "file");
+    assert.match(await hooks.css(), /[.]p-8[{]/);
+
+    await writeFile(entry, 'import "windrust";');
+    // The changed importer is replayed without a new onStart event.
+    await hooks.load(entry, "file");
+    assert.doesNotMatch(await hooks.css(), /[.]p-8[{]/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -154,6 +154,44 @@ test("transforms CSS files without sending them through source extraction", asyn
   assert.equal(updated, false);
 });
 
+test("rejects unsupported stylesheet build directives in transforms and hot updates", async () => {
+  class DirectiveCompiler {
+    transformStylesheet(_id, content) {
+      if (!content.includes("@source")) return { css: content, diagnostics: [] };
+      return {
+        css: "", diagnostics: [],
+        plugins: ["./theme.json"],
+        sources: [{ kind: "path", value: "./templates" }, { kind: "inline", value: "flex" }]
+      };
+    }
+  }
+  const plugin = windrust({ native: DirectiveCompiler });
+  const file = "src/app.css";
+  const source = '@plugin "./theme.json"; @source "./templates"; @source inline("flex");';
+  const assertUnsupported = error => {
+    assert.match(error.message, /app[.]css: @plugin.*stylesheet[.]unsupported-plugin/);
+    assert.match(error.message, /app[.]css: @source.*stylesheet[.]unsupported-source/);
+    assert.match(error.message, /use the WindRust CLI/);
+    return true;
+  };
+  await assert.rejects(() => plugin.transform.call({
+    warn() {},
+    error(message) { throw new Error(message); }
+  }, source, file), assertUnsupported);
+  const errors = [];
+  const modules = [{ id: file }];
+  const context = {
+    file, modules,
+    server: {
+      config: { logger: { warn() {}, error(message) { errors.push(message); } } },
+      moduleGraph: { getModuleById() {}, invalidateModule() {} }
+    }
+  };
+  await assert.rejects(() => plugin.handleHotUpdate({ ...context, read: async () => source }), assertUnsupported);
+  assert.equal(errors.length, 1);
+  assert.equal(await plugin.handleHotUpdate({ ...context, read: async () => ".button {}" }), modules);
+});
+
 test("retransforms CSS on HMR updates and accepts query-string module IDs", async () => {
   const transformed = [];
   class CssNativeCompiler {
