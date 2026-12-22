@@ -839,7 +839,7 @@ fn scope_rule(rule: &CssRule, scope: &str) -> CssRule {
 /// Scopes one comma-separated selector list. Commas nested inside functional
 /// pseudo-classes (`:is()`, `:where()`, `:not()`) or attribute selectors do not split
 /// the list, so `.a:is(.x, .y)` is rewritten as one selector.
-/// Scopes one comma-separated selector list under `scope`, distributing scope lists.
+/// When `scope` is also a list, each selector is rewritten under each scope.
 #[must_use]
 pub fn scope_selector_list(scope: &str, selector: &str) -> String {
     let scopes = split_selector_list(scope);
@@ -853,131 +853,154 @@ pub fn scope_selector_list(scope: &str, selector: &str) -> String {
     combined.join(", ")
 }
 
-fn split_selector_list(selector: &str) -> Vec<String> {
-    let mut parts = Vec::new();
+// Yield unescaped characters outside CSS strings and nested selector functions.
+// Treat the optional whitespace after a hex escape as part of the escape.
+fn selector_top_level(selector: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut chars = selector.char_indices().peekable();
     let mut depth = 0_u32;
-    let mut quote: Option<char> = None;
-    let mut current = String::new();
-    for ch in selector.chars() {
-        match (quote, ch) {
-            (Some(active), c) => {
-                current.push(c);
-                if c == active {
+    let mut quote = None;
+    std::iter::from_fn(move || {
+        while let Some((offset, character)) = chars.next() {
+            if character == '\\' {
+                if chars.peek().is_some_and(|(_, next)| next.is_ascii_hexdigit()) {
+                    for _ in 0..6 {
+                        if !chars.peek().is_some_and(|(_, next)| next.is_ascii_hexdigit()) {
+                            break;
+                        }
+                        chars.next();
+                    }
+                    if chars.peek().is_some_and(|(_, next)| is_css_whitespace(*next))
+                        && chars.next().is_some_and(|(_, next)| next == '\r')
+                        && chars.peek().is_some_and(|(_, next)| *next == '\n')
+                    {
+                        chars.next();
+                    }
+                } else {
+                    chars.next();
+                }
+                continue;
+            }
+            if let Some(active) = quote {
+                if active == character {
                     quote = None;
                 }
+                continue;
             }
-            (None, '"' | '\'') => {
-                quote = Some(ch);
-                current.push(ch);
+            if character == '/' && chars.peek().is_some_and(|(_, next)| *next == '*') {
+                chars.next();
+                while let Some((_, next)) = chars.next() {
+                    if next == '*' && chars.peek().is_some_and(|(_, next)| *next == '/') {
+                        chars.next();
+                        break;
+                    }
+                }
+                continue;
             }
-            (None, '(' | '[') => {
-                depth += 1;
-                current.push(ch);
+            match character {
+                '"' | '\'' => quote = Some(character),
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => return Some((offset, character)),
+                _ => {}
             }
-            (None, ')' | ']') => {
-                depth = depth.saturating_sub(1);
-                current.push(ch);
-            }
-            (None, ',') if depth == 0 => {
-                parts.push(current.trim().to_owned());
-                current.clear();
-            }
-            (None, c) => current.push(c),
+        }
+        None
+    })
+}
+
+fn trim_selector(selector: &str) -> &str {
+    let selector = selector.trim_start_matches(is_css_whitespace);
+    // Trim only a contiguous run of unescaped whitespace at the end.
+    // Whitespace ending an escape belongs to the selector.
+    if !selector.ends_with(is_css_whitespace) {
+        return selector;
+    }
+    let mut whitespace_start = 0;
+    let mut previous_end = 0;
+    for (offset, character) in selector_top_level(selector) {
+        if !is_css_whitespace(character) || previous_end != offset {
+            whitespace_start = offset;
+        }
+        previous_end = offset + character.len_utf8();
+        if !is_css_whitespace(character) {
+            whitespace_start = previous_end;
         }
     }
-    let tail = current.trim();
-    if !tail.is_empty() {
-        parts.push(tail.to_owned());
+    if previous_end == selector.len() {
+        &selector[..whitespace_start]
+    } else {
+        selector
     }
+}
+
+fn split_selector_list(selector: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (offset, character) in selector_top_level(selector) {
+        if character == ',' {
+            parts.push(trim_selector(&selector[start..offset]));
+            start = offset + 1;
+        }
+    }
+    parts.push(trim_selector(&selector[start..]));
     parts.into_iter().filter(|part| !part.is_empty()).collect()
 }
 
-fn scope_complex_selector(scope: &str, selector: &str) -> String {
-    let original = selector.trim();
-    let mut rest = original;
-    let mut folded: Option<String> = None;
+fn document_prefix(selector: &str) -> Option<usize> {
+    [":root", "html", "body"].into_iter().find_map(|prefix| {
+        let head = selector.get(..prefix.len())?;
+        let after = &selector[prefix.len()..];
+        (head.eq_ignore_ascii_case(prefix)
+            && (after.starts_with("/*")
+                || after.chars().next().is_none_or(|c| {
+                    is_css_whitespace(c) || matches!(c, '.' | '#' | '[' | ':' | '>' | '+' | '~')
+                })))
+        .then_some(prefix.len())
+    })
+}
+
+fn trim_leading_selector_trivia(mut selector: &str) -> &str {
     loop {
-        rest = rest.trim_start();
-        if rest.is_empty() {
-            return folded.unwrap_or_else(|| scope.to_owned());
+        selector = selector.trim_start_matches(is_css_whitespace);
+        let Some(comment) = selector.strip_prefix("/*") else { return selector };
+        let Some(end) = comment.find("*/") else { return selector };
+        selector = &comment[end + 2..];
+    }
+}
+
+fn scope_complex_selector(scope: &str, selector: &str) -> String {
+    let original = trim_selector(selector);
+    let mut rest = original;
+    let mut scoped = scope.to_owned();
+    while let Some(prefix_len) = document_prefix(rest) {
+        let compound = &rest[prefix_len..];
+        let end = selector_top_level(compound)
+            .find(|(_, c)| is_css_whitespace(*c) || matches!(c, '>' | '+' | '~'))
+            .map_or(compound.len(), |(offset, _)| offset);
+        scoped.push_str(&compound[..end]);
+        rest = compound[end..].trim_start_matches(is_css_whitespace);
+        let next = trim_leading_selector_trivia(rest);
+        if next.starts_with(['+', '~']) {
+            // A document element's sibling is outside its subtree. Preserve the original
+            // selector specificity without making the scoped selector match anything.
+            return format!("{scope} :is({original}):not(*)");
         }
-        let lowered = rest.to_ascii_lowercase();
-        let mut consumed = false;
-        for document_part in [":root", "html", "body"] {
-            if let Some(after) = lowered.strip_prefix(document_part) {
-                let cut = rest.len() - after.len();
-                let delimiter = after.chars().next();
-                match (delimiter, &folded) {
-                    (None, None) => return scope.to_owned(),
-                    (None, Some(acc)) => return acc.clone(),
-                    (Some(c), None) if c == '.' || c == '#' || c == '[' || c == ':' => {
-                        let tail = &rest[cut..];
-                        let end = tail
-                            .find(|ch: char| {
-                                ch.is_whitespace() || ch == '>' || ch == '+' || ch == '~'
-                            })
-                            .unwrap_or(tail.len());
-                        folded = Some(format!("{scope}{}", &tail[..end]));
-                        rest = &rest[cut + end..];
-                        consumed = true;
-                        break;
-                    }
-                    (Some(c), Some(_)) if c == '.' || c == '#' || c == '[' || c == ':' => {
-                        let tail = &rest[cut..];
-                        let end = tail
-                            .find(|ch: char| {
-                                ch.is_whitespace() || ch == '>' || ch == '+' || ch == '~'
-                            })
-                            .unwrap_or(tail.len());
-                        rest = &rest[cut + end..];
-                        consumed = true;
-                        break;
-                    }
-                    (Some(c), _) if c.is_whitespace() => {
-                        rest = rest[cut..].trim_start();
-                        if folded.is_none() {
-                            folded = Some(scope.to_owned());
-                        }
-                        if rest.starts_with('+') || rest.starts_with('~') {
-                            // A sibling of the document element is outside its subtree by
-                            // definition, so the rule can never match inside the scope. The
-                            // original selector stays wrapped in :is() so the specificity it
-                            // contributed (for example an id inside a nested & list) survives.
-                            return format!("{scope} :is({original}):not(*)");
-                        }
-                        consumed = true;
-                        break;
-                    }
-                    (Some(c), _) if c == '+' || c == '~' => {
-                        // A sibling of the document element is outside its subtree by
-                        // definition, so the rule can never match inside the scope. The
-                        // original selector stays wrapped in :is() so the specificity it
-                        // contributed (for example an id inside a nested & list) survives.
-                        return format!("{scope} :is({original}):not(*)");
-                    }
-                    (Some('>'), None) => {
-                        folded = Some(scope.to_owned());
-                        rest = &rest[cut..];
-                        consumed = true;
-                        break;
-                    }
-                    (Some('>'), Some(_)) => {
-                        rest = &rest[cut..];
-                        consumed = true;
-                        break;
-                    }
-                    _ => {}
-                }
+        if let Some(child) = next.strip_prefix('>') {
+            let child = trim_leading_selector_trivia(child);
+            if document_prefix(child).is_some() {
+                rest = child;
+            } else {
+                break;
             }
-        }
-        if !consumed {
-            break;
+        } else if document_prefix(next).is_some() {
+            rest = next;
         }
     }
-    match &folded {
-        Some(acc) => format!("{acc} {}", rest.trim_start()),
-        None => format!("{scope} {}", rest.trim_start()),
+    if !rest.is_empty() {
+        scoped.push(' ');
+        scoped.push_str(rest);
     }
+    scoped
 }
 
 fn is_css_whitespace(character: char) -> bool {
@@ -995,7 +1018,10 @@ pub fn is_safe_css_fragment(value: &str) -> bool {
     let mut quote = None;
     let mut escaped = false;
     for (offset, character) in value.char_indices() {
-        if character.is_control() && !(quote.is_none() && is_css_whitespace(character)) {
+        if character.is_control()
+            && character != '\t'
+            && !(quote.is_none() && is_css_whitespace(character))
+        {
             return false;
         }
         if escaped {
@@ -1707,7 +1733,9 @@ mod tests {
     }
 
     #[test]
-    fn safe_fragments_allow_only_unquoted_horizontal_whitespace_controls() {
+    fn safe_fragments_allow_tabs_in_quotes_but_not_literal_newlines_or_other_controls() {
+        assert!(super::is_safe_css_fragment("\"one\ttwo\""));
+        assert!(super::is_safe_css_fragment("'one\ttwo'"));
         assert!(super::is_safe_css_fragment("calc(1px\t+\n2px)"));
         assert!(super::is_safe_css_fragment("calc(1px\u{000c}+\u{000c}2px)"));
         assert!(!super::is_safe_css_fragment("calc(1px\u{8}+2px)"));
@@ -2015,6 +2043,42 @@ mod scope_tests {
                 .contains("[data-plugin-scope=\"a\"] .a:is(.x, .y), [data-plugin-scope=\"a\"] .b"),
             "{scoped}"
         );
+    }
+
+    #[test]
+    fn keeps_escaped_selector_list_delimiters_and_strings_atomic() {
+        assert_eq!(
+            scope_selector_list(".scope", r#".x\,y, [data-label="a\",b"], .c"#),
+            r#".scope .x\,y, .scope [data-label="a\",b"], .scope .c"#
+        );
+        assert_eq!(
+            scope_selector_list(
+                r".first\,part, .second",
+                r#":is([data-label='a\'b,c'], .nested), .x\2c name, .last"#,
+            ),
+            r#".first\,part :is([data-label='a\'b,c'], .nested), .first\,part .x\2c name, .first\,part .last, .second :is([data-label='a\'b,c'], .nested), .second .x\2c name, .second .last"#
+        );
+        assert_eq!(scope_selector_list(".scope", r".x\ , .y"), r".scope .x\ , .scope .y");
+        assert_eq!(scope_selector_list(".scope", r".x\2c , .y"), r".scope .x\2c , .scope .y");
+    }
+
+    #[test]
+    fn chained_document_selectors_keep_all_compound_conditions() {
+        for (selector, expected) in [
+            ("html body.dark .x", ".scope.dark .x"),
+            ("html/**/.dark body/**/.class .x", ".scope/**/.dark/**/.class .x"),
+            ("HTML.night>BoDy.dark > .x", ".scope.night.dark > .x"),
+            ("html > body .x", ".scope .x"),
+            ("html>body", ".scope"),
+            ("html >/**/ body.dark .x", ".scope.dark .x"),
+            ("html /* between */ body.dark > .x", ".scope.dark > .x"),
+            ("html /* before child */ > .x", ".scope /* before child */ > .x"),
+            (r#"html[lang="en US"] > body:is(.a, .b) .x"#, r#".scope[lang="en US"]:is(.a, .b) .x"#),
+            (r"html.dark\ mode body.foo\>bar", r".scope.dark\ mode.foo\>bar"),
+            ("body > .card", ".scope > .card"),
+        ] {
+            assert_eq!(scope_selector_list(".scope", selector), expected, "{selector}");
+        }
     }
 
     #[test]

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
@@ -16,7 +17,7 @@ function isolatedPackage(t) {
   writeFileSync(join(root, "package.json"), '{"type":"module"}');
   copyFileSync(new URL("../dist/index.js", import.meta.url), join(root, "dist", "index.js"));
   copyFileSync(new URL("../dist/validation.js", import.meta.url), join(root, "dist", "validation.js"));
-  writeFileSync(join(root, "dist", "index.d.ts"), "export {};\n");
+  copyFileSync(new URL("../dist/index.d.ts", import.meta.url), join(root, "dist", "index.d.ts"));
   writeFileSync(join(root, "dist", "bindings", "windrust_wasm_bg.wasm"),
     new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
   return root;
@@ -143,6 +144,32 @@ test("implicit and explicit default URLs share initialization and failures reset
   equivalent.free();
 });
 
+test("opaque module sources can be reused without comparing or consuming their contents", async (t) => {
+  const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+  const makeSources = [
+    () => new Request("https://example.test/windrust.wasm"),
+    () => new Response(bytes),
+    () => new WebAssembly.Module(bytes)
+  ];
+  for (const make of makeSources) {
+    const root = isolatedPackage(t);
+    const bindingPath = join(root, "dist", "bindings", "windrust_wasm.js");
+    writeFileSync(bindingPath, stubBindings);
+    const api = await import(pathToFileURL(join(root, "dist", "index.js")).href);
+    const bindings = await import(pathToFileURL(bindingPath).href);
+    const source = make();
+    const results = await Promise.all([
+      api.createBundledWasmCompiler({ moduleSource: source }),
+      api.createBundledWasmCompiler({ moduleSource: source })
+    ]);
+    assert.equal(bindings.calls.length, 1);
+    assert.equal(bindings.calls[0].module_or_path, source);
+    if (source instanceof Response) assert.equal(source.bodyUsed, false);
+    await assert.rejects(api.createBundledWasmCompiler({ moduleSource: make() }), /different moduleSource/);
+    results.forEach((compiler) => compiler.free());
+  }
+});
+
 test("prepack validates JS exports, binary integrity and binding compatibility", (t) => {
   const root = isolatedPackage(t);
   const checkPath = join(root, "check-artifacts.mjs");
@@ -151,6 +178,10 @@ test("prepack validates JS exports, binary integrity and binding compatibility",
   const indexPath = join(root, "dist", "index.js");
   const validationPath = join(root, "dist", "validation.js");
   copyFileSync(new URL("../check-artifacts.mjs", import.meta.url), checkPath);
+  const requirements = createRequire(import.meta.url);
+  const typescriptDirectory = dirname(requirements.resolve("typescript/package.json"));
+  mkdirSync(join(root, "node_modules"));
+  symlinkSync(typescriptDirectory, join(root, "node_modules", "typescript"), "junction");
   writeFileSync(bindingPath, stubBindings);
   const run = () => spawnSync(process.execPath, [checkPath], { encoding: "utf8" });
   assert.equal(run().status, 0);
@@ -170,6 +201,12 @@ test("prepack validates JS exports, binary integrity and binding compatibility",
   writeFileSync(indexPath, "export const unrelated = 1;");
   assert.match(run().stderr, /missing createWasmCompiler/);
   writeFileSync(indexPath, index);
+
+  const declarationPath = join(root, "dist", "index.d.ts");
+  writeFileSync(declarationPath, "export declare function broken(");
+  assert.match(run().stderr, /index.d.ts does not parse/);
+  writeFileSync(declarationPath, "export {};\n");
+  assert.match(run().stderr, /index.d.ts is missing createWasmCompiler/);
   rmSync(validationPath);
   assert.match(run().stderr, /without dist\/validation.js/);
 });
@@ -410,6 +447,8 @@ test("validates WASM options, including positional inputs, before construction",
   for (const [options, message] of [
     [null, /options must be an object/], [[], /options must be an object/],
     [{ pretty: 1 }, /pretty/], [{ config: false }, /config/], [{ moduleSource: {} }, /moduleSource/],
+    ...["", "  ", new Uint8Array(), new ArrayBuffer(0), new DataView(new ArrayBuffer(5), 5)]
+      .map((moduleSource) => [{ moduleSource }, /moduleSource/]),
     [{ native: FakeCompiler }, /unknown WASM compiler option/], [{ scope: "x" }, /unknown WASM compiler option/],
     [{ browserTarget: "oops" }, /unknown browser target/]
   ]) {

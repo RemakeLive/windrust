@@ -15,7 +15,7 @@ use std::{
 use serde::Serialize;
 use windrust_css_ir::{CssDeclaration, CssDocument, CssRule, CssSerializationMode, OrderKey};
 use windrust_diagnostics::{Diagnostic, DiagnosticBag, DiagnosticCode, Severity};
-use windrust_scanner::{scan_checked, ExtractionMode};
+use windrust_scanner::{decode_html_attribute, scan_checked, ExtractionMode};
 use windrust_span::{validate_source_len, SourceSizeError};
 use windrust_span::{SourceId, Span};
 use windrust_syntax::{
@@ -130,20 +130,6 @@ impl AdapterSourceBudget {
         }
         match candidates {
             Some(candidates) => compiler.update_source_with_candidates(source, candidates),
-            None if old.is_some()
-                && compiler
-                    .sources
-                    .get(&id)
-                    .is_some_and(|previous| previous.content() == source.content()) =>
-            {
-                let tokens = scan_checked(source.content())
-                    .map_err(source_size_error)
-                    .map_err(AdapterUpdateError::Compiler)?
-                    .into_iter()
-                    .map(|token| CandidateInput::new(token.raw(), token.span()))
-                    .collect::<Vec<_>>();
-                compiler.update_source_with_candidates(source, tokens)
-            }
             None => compiler.update_source(source),
         }
         .map_err(AdapterUpdateError::Compiler)?;
@@ -604,11 +590,19 @@ impl CompilerConfig {
     #[must_use]
     pub fn fingerprint(&self) -> u64 {
         let mut hash =
-            stable_hash_with_seed(0xcbf29ce484222325_u64, b"utilitycss-compiler-fingerprint-v2");
+            stable_hash_with_seed(0xcbf29ce484222325_u64, b"utilitycss-compiler-fingerprint-v3");
         hash = stable_hash_with_seed(hash, &self.theme.fingerprint().to_le_bytes());
         for (name, definition) in self.utilities.definitions() {
             hash = stable_hash_text(hash, name);
             hash = stable_hash_with_seed(hash, &definition.fingerprint().to_le_bytes());
+        }
+        hash = stable_hash_with_seed(
+            hash,
+            &(self.utilities.order_aliases().len() as u64).to_le_bytes(),
+        );
+        for (alias, target) in self.utilities.order_aliases() {
+            hash = stable_hash_text(hash, alias);
+            hash = stable_hash_text(hash, target);
         }
         for (name, definition) in self.variants.definitions() {
             hash = stable_hash_text(hash, name);
@@ -697,6 +691,7 @@ pub struct CandidateInput {
     raw: String,
     span: Span,
     mode: ExtractionMode,
+    html_attribute: bool,
 }
 
 /// Provenance for one candidate in an incremental source index.
@@ -772,13 +767,21 @@ impl CandidateInput {
     /// Creates a candidate from its source text and byte span.
     #[must_use]
     pub fn new(raw: impl Into<String>, span: Span) -> Self {
-        Self { raw: raw.into(), span, mode: ExtractionMode::Text }
+        Self { raw: raw.into(), span, mode: ExtractionMode::Text, html_attribute: false }
     }
 
     /// Marks this candidate as produced by a particular extraction mode.
     #[must_use]
     pub const fn with_extraction_mode(mut self, mode: ExtractionMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Interprets the verified original bytes as a class from an HTML attribute.
+    /// Character references are decoded by the compiler, not supplied by the host.
+    #[must_use]
+    pub const fn with_html_attribute(mut self, html_attribute: bool) -> Self {
+        self.html_attribute = html_attribute;
         self
     }
 
@@ -792,6 +795,12 @@ impl CandidateInput {
     #[must_use]
     pub const fn span(&self) -> Span {
         self.span
+    }
+
+    /// Returns whether this raw source slice comes from an encoded HTML attribute.
+    #[must_use]
+    pub const fn needs_html_attribute_decoding(&self) -> bool {
+        self.html_attribute
     }
 
     /// Returns the extraction mode attached to this candidate.
@@ -947,6 +956,7 @@ pub struct Compiler {
     sources: BTreeMap<SourceId, SourceInput>,
     source_candidates: BTreeMap<SourceId, BTreeMap<String, Vec<Span>>>,
     source_origins: BTreeMap<SourceId, Vec<CandidateOrigin>>,
+    scanner_sources: BTreeSet<SourceId>,
     candidate_sources: BTreeMap<String, BTreeSet<SourceId>>,
     candidate_cache: BTreeMap<String, CandidateCacheEntry>,
     pending_stats: CompileStats,
@@ -961,13 +971,18 @@ impl Compiler {
             sources: BTreeMap::new(),
             source_candidates: BTreeMap::new(),
             source_origins: BTreeMap::new(),
+            scanner_sources: BTreeSet::new(),
             candidate_sources: BTreeMap::new(),
             candidate_cache: BTreeMap::new(),
             pending_stats: CompileStats::default(),
         }
     }
 
-    /// Inserts or replaces source content by stable source identity.
+    /// Inserts or replaces source content by stable source identity using automatic scanning.
+    ///
+    /// Identical scanner-derived updates retain their indexed candidates and provenance without
+    /// rescanning. Calling this after a host-supplied update replaces that selection, even when
+    /// the source text has not changed.
     pub fn update_source(&mut self, source: SourceInput) -> Result<(), CompilerError> {
         if source.id().as_str().is_empty() {
             return Err(CompilerError::EmptySourceId);
@@ -975,7 +990,7 @@ impl Compiler {
         validate_source_len(source.content().len()).map_err(source_size_error)?;
         let source_id = source.id().clone();
         if let Some(previous) = self.sources.get(&source_id) {
-            if previous.content() == source.content() {
+            if self.scanner_sources.contains(&source_id) && previous.content() == source.content() {
                 self.sources.insert(source_id, source);
                 return Ok(());
             }
@@ -986,7 +1001,9 @@ impl Compiler {
             .into_iter()
             .map(|token| CandidateInput::new(token.raw(), token.span()))
             .collect::<Vec<_>>();
-        self.update_source_with_candidates(source, tokens)
+        self.update_source_with_candidates(source, tokens)?;
+        self.scanner_sources.insert(source_id);
+        Ok(())
     }
 
     /// Inserts or replaces source content using candidates supplied by a host-language extractor.
@@ -1013,15 +1030,19 @@ impl Compiler {
         for candidate in candidates {
             validate_candidate(&source, &candidate)?;
             candidates_found += 1;
-            new_candidates.entry(candidate.raw.clone()).or_default().push(candidate.span);
+            let class = if candidate.html_attribute {
+                decode_html_attribute(&candidate.raw).text().to_owned()
+            } else {
+                candidate.raw
+            };
+            new_candidates.entry(class).or_default().push(candidate.span);
             origins.push(CandidateOrigin {
                 source_id: source_id.clone(),
                 span: candidate.span,
                 extraction_mode: candidate.mode,
             });
         }
-        let previous_candidates =
-            self.source_candidates.get(&source_id).cloned().unwrap_or_default();
+        let previous_candidates = self.source_candidates.remove(&source_id).unwrap_or_default();
         for raw in previous_candidates.keys() {
             if !new_candidates.contains_key(raw) {
                 self.remove_candidate_reference(raw, &source_id);
@@ -1034,6 +1055,7 @@ impl Compiler {
         }
         self.source_candidates.insert(source_id.clone(), new_candidates);
         self.source_origins.insert(source_id.clone(), origins);
+        self.scanner_sources.remove(&source_id);
         self.pending_stats.sources_scanned += 1;
         self.pending_stats.bytes_scanned += source.content().len();
         self.pending_stats.candidates_found += candidates_found;
@@ -1043,6 +1065,7 @@ impl Compiler {
 
     /// Removes a source and returns whether it was present.
     pub fn remove_source(&mut self, id: &SourceId) -> bool {
+        self.scanner_sources.remove(id);
         let Some(previous_candidates) = self.source_candidates.remove(id) else {
             self.source_origins.remove(id);
             return self.sources.remove(id).is_some();
@@ -1065,6 +1088,7 @@ impl Compiler {
         self.sources.clear();
         self.source_candidates.clear();
         self.source_origins.clear();
+        self.scanner_sources.clear();
         self.candidate_sources.clear();
         self.candidate_cache.clear();
         self.pending_stats = CompileStats::default();
@@ -1085,6 +1109,19 @@ impl Compiler {
     /// Builds all known source units into deterministic CSS and diagnostics.
     #[must_use]
     pub fn build(&mut self) -> CompileOutput {
+        self.build_inner(true)
+    }
+
+    /// Builds diagnostics for all known sources without serializing CSS.
+    ///
+    /// Uses the same candidate cache and reports the same diagnostics as [`Self::build`],
+    /// including warnings for synthesized reset rules.
+    #[must_use]
+    pub fn build_diagnostics(&mut self) -> DiagnosticBag {
+        self.build_inner(false).diagnostics
+    }
+
+    fn build_inner(&mut self, emit_css: bool) -> CompileOutput {
         let mut stats = std::mem::take(&mut self.pending_stats);
         stats.unique_candidates = self.candidate_sources.len();
         // Populate cache misses before borrowing cached rules for the output.
@@ -1127,8 +1164,10 @@ impl Compiler {
                     uses_contain_custom_properties || rule_uses_contain_custom_properties(rule);
                 uses_reverse_custom_properties =
                     uses_reverse_custom_properties || rule_uses_reverse_custom_properties(rule);
-                collect_animation_names(rule, &mut animation_names);
-                rules.push(rule);
+                if emit_css {
+                    collect_animation_names(rule, &mut animation_names);
+                    rules.push(rule);
+                }
             }
             if entry.syntax_error.is_some() || !entry.diagnostics.is_empty() {
                 for source_id in source_ids {
@@ -1139,7 +1178,13 @@ impl Compiler {
                     {
                         for span in spans {
                             if let Some(error) = &entry.syntax_error {
-                                diagnostics.push(error.to_diagnostic(source_id.clone(), *span));
+                                diagnostics.push(candidate_syntax_diagnostic(
+                                    error,
+                                    source_id,
+                                    *span,
+                                    raw,
+                                    self.sources.get(source_id),
+                                ));
                             }
                             for diagnostic in &entry.diagnostics {
                                 diagnostics.push(
@@ -1181,18 +1226,23 @@ impl Compiler {
             {
                 diagnostics.push(diagnostic);
             }
-            synthesized.push(reset);
+            if emit_css {
+                synthesized.push(reset);
+            }
         }
 
-        synthesized.extend(animation_keyframe_rules(&animation_names));
-        rules.extend(synthesized.iter());
-
-        stats.rules_generated = rules.len();
-        let css = CssDocument::serialize_rules(
-            rules,
-            self.config.serialization_mode(),
-            self.config.scope(),
-        );
+        let css = if emit_css {
+            synthesized.extend(animation_keyframe_rules(&animation_names));
+            rules.extend(synthesized.iter());
+            stats.rules_generated = rules.len();
+            CssDocument::serialize_rules(
+                rules,
+                self.config.serialization_mode(),
+                self.config.scope(),
+            )
+        } else {
+            String::new()
+        };
         CompileOutput { css, diagnostics, stats }
     }
 
@@ -1226,7 +1276,17 @@ impl Compiler {
         span: Span,
     ) -> Result<Vec<windrust_css_ir::CssRule>, Diagnostic> {
         validate_composition_selector(raw, selector, &source, span)?;
+        self.compose_candidate_for_valid_selector(raw, selector, source, span)
+    }
 
+    #[allow(clippy::result_large_err)]
+    fn compose_candidate_for_valid_selector(
+        &mut self,
+        raw: &str,
+        selector: &str,
+        source: SourceId,
+        span: Span,
+    ) -> Result<Vec<windrust_css_ir::CssRule>, Diagnostic> {
         let candidate = parse(raw).map_err(|error| {
             apply_diagnostic(
                 "apply.invalid-syntax",
@@ -1298,8 +1358,18 @@ impl Compiler {
     pub fn compose(&mut self, input: CompositionInput<'_>) -> CompositionOutput {
         let mut rules = Vec::new();
         let mut diagnostics = Vec::new();
+        let selector_problem = composition_selector_problem(input.selector);
         for candidate in input.candidates {
-            match self.compose_candidate(
+            if let Some(problem) = selector_problem {
+                diagnostics.push(invalid_composition_selector(
+                    candidate.raw(),
+                    problem,
+                    input.source,
+                    candidate.span(),
+                ));
+                continue;
+            }
+            match self.compose_candidate_for_valid_selector(
                 candidate.raw(),
                 input.selector,
                 input.source.clone(),
@@ -2689,6 +2759,33 @@ fn browser_diagnostics(report: &BrowserSupportReport) -> Vec<Diagnostic> {
         .collect()
 }
 
+type CompositionSelectorProblem = (&'static str, &'static str);
+
+fn composition_selector_problem(selector: &str) -> Option<CompositionSelectorProblem> {
+    if selector.trim().is_empty() {
+        return Some(("an empty selector", "add @apply inside a style rule with a selector"));
+    }
+    if validate_selector(selector).is_err() {
+        return Some(("an unsafe selector", "use a valid CSS style-rule selector"));
+    }
+    None
+}
+
+fn invalid_composition_selector(
+    raw: &str,
+    (reason, help): CompositionSelectorProblem,
+    source: &SourceId,
+    span: Span,
+) -> Diagnostic {
+    apply_diagnostic(
+        "apply.invalid-selector",
+        format!("cannot compose `{raw}` into {reason}"),
+        source.clone(),
+        span,
+        Some(help),
+    )
+}
+
 #[allow(clippy::result_large_err)]
 fn validate_composition_selector(
     raw: &str,
@@ -2696,25 +2793,10 @@ fn validate_composition_selector(
     source: &SourceId,
     span: Span,
 ) -> Result<(), Diagnostic> {
-    if selector.trim().is_empty() {
-        return Err(apply_diagnostic(
-            "apply.invalid-selector",
-            format!("cannot compose `{raw}` into an empty selector"),
-            source.clone(),
-            span,
-            Some("add @apply inside a style rule with a selector"),
-        ));
+    match composition_selector_problem(selector) {
+        Some(problem) => Err(invalid_composition_selector(raw, problem, source, span)),
+        None => Ok(()),
     }
-    if validate_selector(selector).is_err() {
-        return Err(apply_diagnostic(
-            "apply.invalid-selector",
-            format!("cannot compose `{raw}` into an unsafe selector"),
-            source.clone(),
-            span,
-            Some("use a valid CSS style-rule selector"),
-        ));
-    }
-    Ok(())
 }
 
 fn apply_diagnostic(
@@ -2801,6 +2883,27 @@ fn class_list_token_end(source: &str, start: usize) -> usize {
         cursor += character.len_utf8();
     }
     cursor
+}
+
+fn candidate_syntax_diagnostic(
+    error: &ParseError,
+    source_id: &SourceId,
+    span: Span,
+    class: &str,
+    source: Option<&SourceInput>,
+) -> Diagnostic {
+    let original =
+        source.and_then(|source| source.content().get(span.start() as usize..span.end() as usize));
+    if let Some(original) = original.filter(|original| *original != class) {
+        let decoded = decode_html_attribute(original);
+        let offset = error.offset().min(class.len());
+        let mapped = decoded
+            .source_range(offset..offset)
+            .and_then(|range| u32::try_from(range.start).ok())
+            .map_or(span, |relative| Span::empty(span.start() + relative));
+        return error.to_diagnostic_at_source_span(source_id.clone(), mapped);
+    }
+    error.to_diagnostic(source_id.clone(), span)
 }
 
 fn validate_candidate(
@@ -3178,6 +3281,45 @@ mod tests {
     }
 
     #[test]
+    fn compiler_fingerprint_includes_order_alias_targets() {
+        let mut utilities = windrust_utilities::UtilityRegistry::new();
+        utilities.register_order_alias("p-4", "m-4");
+        let first = CompilerConfig::new().with_utility_registry(utilities.clone()).fingerprint();
+        utilities.register_order_alias("p-4", "m-5");
+        let second = CompilerConfig::new().with_utility_registry(utilities).fingerprint();
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn unchanged_text_updates_only_rescan_when_switching_from_explicit_candidates() {
+        use windrust_scanner::ExtractionMode;
+
+        let mut compiler = Compiler::new(CompilerConfig::new());
+        let id = SourceId::new("fixture");
+        let source = SourceInput::new(id.clone(), "p-4 flex");
+        compiler.update_source(source.clone()).unwrap();
+        let original = compiler.candidate_origins(&id).to_vec();
+        assert_eq!(original.len(), 2);
+        assert!(original.iter().all(|origin| origin.extraction_mode == ExtractionMode::Text));
+        let _ = compiler.build();
+        compiler.update_source(source.clone()).unwrap();
+        assert_eq!(compiler.candidate_origins(&id), original);
+        assert_eq!(compiler.build().stats().sources_scanned(), 0);
+        compiler
+            .update_source_with_candidates(
+                source.clone(),
+                [CandidateInput::new("p-4", Span::new(0, 3).unwrap())
+                    .with_extraction_mode(ExtractionMode::Ast)],
+            )
+            .unwrap();
+        assert_eq!(compiler.candidate_origins(&id)[0].extraction_mode, ExtractionMode::Ast);
+        assert!(!compiler.build().css().contains(".flex{"));
+        compiler.update_source(source).unwrap();
+        assert_eq!(compiler.candidate_origins(&id), original);
+        assert!(compiler.build().css().contains(".flex{"));
+    }
+
+    #[test]
     fn adapter_budget_automatic_update_replaces_explicit_selection_for_same_content() {
         let mut budget = super::AdapterSourceBudget::default();
         let mut compiler = Compiler::default();
@@ -3187,7 +3329,8 @@ mod tests {
             .update(
                 &mut compiler,
                 source.clone(),
-                Some(vec![CandidateInput::new("p-4", Span::new(0, 3).unwrap())]),
+                Some(vec![CandidateInput::new("p-4", Span::new(0, 3).unwrap())
+                    .with_extraction_mode(windrust_scanner::ExtractionMode::Ast)]),
             )
             .unwrap();
         let explicit_bytes = budget.bytes;
@@ -3195,7 +3338,20 @@ mod tests {
         assert!(css.contains(".p-4{"));
         assert!(!css.contains(".flex{"));
 
+        assert_eq!(
+            compiler.candidate_origins(&id)[0].extraction_mode,
+            windrust_scanner::ExtractionMode::Ast
+        );
+        budget.update(&mut compiler, source.clone(), None).unwrap();
+        let origins = compiler.candidate_origins(&id).to_vec();
+        assert_eq!(origins.len(), 2);
+        assert!(origins
+            .iter()
+            .all(|origin| origin.extraction_mode == windrust_scanner::ExtractionMode::Text));
+        let _ = compiler.build();
         budget.update(&mut compiler, source, None).unwrap();
+        assert_eq!(compiler.candidate_origins(&id), origins);
+        assert_eq!(compiler.build().stats().sources_scanned(), 0);
         assert!(budget.bytes < explicit_bytes);
         assert_eq!(budget.bytes, id.as_str().len() + "p-4 flex".len());
         let css = compiler.build().css().to_owned();
@@ -3295,6 +3451,19 @@ mod tests {
         let result = compiler.update_source(SourceInput::new(SourceId::new(""), "content"));
 
         assert_eq!(result, Err(CompilerError::EmptySourceId));
+    }
+
+    #[test]
+    fn text_scanning_does_not_lower_unknown_star_variants_as_plain_utilities() {
+        let mut compiler = Compiler::new(
+            CompilerConfig::new().with_serialization_mode(CssSerializationMode::Minified),
+        );
+        compiler
+            .update_source(SourceInput::new(SourceId::new("classes.txt"), "*:p-4 flex"))
+            .expect("source ID is valid");
+        let output = compiler.build();
+        assert!(output.css().contains(".flex{display:flex;}"));
+        assert!(!output.css().contains(".p-4{"));
     }
 
     #[test]
@@ -3828,6 +3997,23 @@ mod tests {
             assert_eq!(preview.css().matches(&format!("@keyframes {name}")).count(), 1);
         }
         assert!(!preview.css().contains("@keyframes ping"));
+    }
+
+    #[test]
+    fn diagnostics_without_css_match_full_build_and_preserve_output() {
+        let mut compiler =
+            Compiler::new(CompilerConfig::new().with_browser_target(BrowserTarget::Safari15));
+        compiler
+            .update_source(SourceInput::new(SourceId::new("index"), "blur-sm animate-spin p-[]"))
+            .expect("source is valid");
+        let diagnostics = compiler.build_diagnostics();
+        let full = compiler.build();
+        assert_eq!(&diagnostics, full.diagnostics());
+        assert!(!diagnostics.is_empty());
+        assert!(diagnostics.iter().any(|diagnostic| diagnostic.source().is_none()));
+        assert!(full.css().contains("@keyframes spin"));
+        assert!(full.css().contains(".blur-sm"));
+        assert_eq!(full.stats().cache_hits(), 3);
     }
 
     #[test]
@@ -4489,6 +4675,57 @@ mod tests {
     }
 
     #[test]
+    fn html_attribute_candidates_resolve_from_verified_original_source_bytes() {
+        let mut compiler = Compiler::new(CompilerConfig::new());
+        let source_id = SourceId::new("template.html");
+        let source = "<div class='p&#45;4'>";
+        let start = source.find("p&#45;4").unwrap() as u32;
+        let span = Span::new(start, start + 7).unwrap();
+        compiler
+            .update_source_with_candidates(
+                SourceInput::new(source_id.clone(), source),
+                [CandidateInput::new("p&#45;4", span)
+                    .with_html_attribute(true)
+                    .with_extraction_mode(windrust_scanner::ExtractionMode::Static)],
+            )
+            .unwrap();
+        assert!(compiler.build().css().contains(".p-4"));
+        assert_eq!(compiler.candidate_origins(&source_id)[0].span, span);
+        assert!(matches!(
+            compiler.update_source_with_candidates(
+                SourceInput::new(source_id, source),
+                [CandidateInput::new("p-4", span).with_html_attribute(true)],
+            ),
+            Err(CompilerError::InvalidCandidateSpan { .. }),
+        ));
+    }
+
+    #[test]
+    fn html_attribute_syntax_errors_use_original_offsets_in_the_span_and_message() {
+        let mut compiler = Compiler::new(CompilerConfig::new());
+        let source = "<div title='é' class='hover&colon;p-[]'>";
+        let original = "hover&colon;p-[]";
+        let decoded = "hover:p-[]";
+        let offset = windrust_syntax::parse(decoded).unwrap_err().offset();
+        let start = source.find(original).unwrap() as u32;
+        let expected = start + (offset + original.len() - decoded.len()) as u32;
+        compiler
+            .update_source_with_candidates(
+                SourceInput::new(SourceId::new("template.html"), source),
+                [CandidateInput::new(
+                    original,
+                    Span::new(start, start + original.len() as u32).unwrap(),
+                )
+                .with_html_attribute(true)],
+            )
+            .unwrap();
+        let output = compiler.build();
+        let diagnostic = output.diagnostics().iter().next().expect("syntax diagnostic");
+        assert_eq!(diagnostic.span(), Some(Span::empty(expected)));
+        assert!(diagnostic.message().ends_with(&format!("at byte {expected}")));
+    }
+
+    #[test]
     fn host_extractors_cannot_invent_candidate_spans() {
         let mut compiler = Compiler::new(CompilerConfig::new());
         let result = compiler.update_source_with_candidates(
@@ -4604,6 +4841,31 @@ mod tests {
             .expect_err("unsafe selector must be rejected");
 
         assert_eq!(error.code().as_str(), "apply.invalid-selector");
+    }
+
+    #[test]
+    fn batched_selector_errors_keep_each_candidate_span_and_message() {
+        let source = SourceId::new("styles.css");
+        let candidates = [
+            ApplyCandidate::new("p-4", Span::new(5, 8).expect("span is ordered")),
+            ApplyCandidate::new("flex", Span::new(9, 13).expect("span is ordered")),
+        ];
+        let mut compiler = Compiler::new(CompilerConfig::new());
+        for selector in ["", ".a;"] {
+            let output = compiler.compose(CompositionInput {
+                source: &source,
+                selector,
+                candidates: &candidates,
+            });
+            assert!(output.rules.is_empty());
+            assert_eq!(output.diagnostics.len(), candidates.len());
+            for (diagnostic, candidate) in output.diagnostics.iter().zip(&candidates) {
+                let single = compiler
+                    .compose_candidate(candidate.raw(), selector, source.clone(), candidate.span())
+                    .expect_err("the same selector fails individual validation");
+                assert_eq!(diagnostic, &single);
+            }
+        }
     }
 
     #[test]

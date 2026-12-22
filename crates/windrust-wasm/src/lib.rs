@@ -131,6 +131,8 @@ struct WasmCandidateInput {
     end: u32,
     #[serde(default, rename = "extractionMode")]
     extraction_mode: Option<String>,
+    #[serde(default, rename = "htmlAttribute")]
+    html_attribute: Option<bool>,
 }
 
 /// A statically extracted candidate returned across the WASM boundary.
@@ -141,6 +143,8 @@ struct WasmCandidate {
     start: u32,
     end: u32,
     extraction_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    html_attribute: Option<bool>,
 }
 
 #[wasm_bindgen]
@@ -218,7 +222,10 @@ impl WasmCompiler {
                 // must be checked on the object before deserializing it.
                 let object: &js_sys::Object = value.unchecked_ref();
                 for key in js_sys::Object::keys(object).iter().filter_map(|key| key.as_string()) {
-                    if !matches!(key.as_str(), "raw" | "start" | "end" | "extractionMode") {
+                    if !matches!(
+                        key.as_str(),
+                        "raw" | "start" | "end" | "extractionMode" | "htmlAttribute"
+                    ) {
                         return Err(format!("unknown field `{key}` in candidate"));
                     }
                 }
@@ -226,7 +233,8 @@ impl WasmCompiler {
                     .map_err(|error| format!("invalid candidate: {error}"))?;
                 let span = Span::new(candidate.start, candidate.end)
                     .ok_or_else(|| "candidate start must not exceed candidate end".to_owned())?;
-                let input = CandidateInput::new(candidate.raw, span);
+                let input = CandidateInput::new(candidate.raw, span)
+                    .with_html_attribute(candidate.html_attribute.unwrap_or(false));
                 match candidate.extraction_mode.as_deref() {
                     None => Ok(input),
                     Some(name) => ExtractionMode::parse(name)
@@ -248,7 +256,7 @@ impl WasmCompiler {
     /// Extracts static class candidates using SWC or the selected framework adapter.
     ///
     /// The returned array shares the N-API `JsCandidate` shape (`raw`, `start`, `end`,
-    /// `extractionMode`).
+    /// `extractionMode` and optional `htmlAttribute`).
     #[wasm_bindgen(js_name = extractCandidates)]
     pub fn extract_candidates(
         &self,
@@ -260,21 +268,29 @@ impl WasmCompiler {
             SourceKind::JavaScript(kind) => extract_swc(&content, kind)
                 .map_err(js_error)?
                 .into_iter()
-                .map(|candidate| (candidate.raw(), candidate.span(), ExtractionMode::Ast))
+                .map(|candidate| (candidate.raw(), candidate.span(), ExtractionMode::Ast, false))
                 .collect::<Vec<_>>(),
             SourceKind::Framework(framework) => extract_for_framework(&content, framework)
                 .map_err(js_error)?
                 .into_iter()
-                .map(|candidate| (candidate.raw(), candidate.span(), ExtractionMode::Static))
+                .map(|candidate| {
+                    (
+                        candidate.raw(),
+                        candidate.span(),
+                        ExtractionMode::Static,
+                        candidate.needs_html_attribute_decoding(),
+                    )
+                })
                 .collect(),
         };
         let out = candidates
             .into_iter()
-            .map(|(raw, span, mode)| WasmCandidate {
+            .map(|(raw, span, mode, html_attribute)| WasmCandidate {
                 raw: raw.to_owned(),
                 start: span.start(),
                 end: span.end(),
                 extraction_mode: Some(mode.as_str().to_owned()),
+                html_attribute: html_attribute.then_some(true),
             })
             .collect::<Vec<_>>();
         serde_wasm_bindgen::to_value(&out).map_err(js_error)

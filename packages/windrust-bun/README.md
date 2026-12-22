@@ -38,9 +38,11 @@ Then reference the virtual stylesheet from HTML:
 ```
 
 The adapter keeps one compiler across Bun build cycles and updates only changed sources. It
-retains unchanged modules when Bun omits them from an incremental callback, and tracks the
-dependency graph to remove deleted modules. Imported `.css` files are transformed through
-the same native `transformStylesheet` API used by Node and Vite.
+retains unchanged modules when Bun omits them from an incremental callback, and removes
+deleted files when Bun reloads virtual CSS. To prune existing but unreachable files in serve
+mode, supply the complete list of HTML route entrypoints. If an HMR update rebuilds only a
+script and Bun keeps the virtual stylesheet cached, CSS stays unchanged until a fresh build.
+Imported `.css` files use the native `transformStylesheet` API shared by Node and Vite.
 
 Pass `debug: true` to log build numbers, retained source counts, successful rebuilds, and HMR
 failures. Diagnostics include source locations when the source is available.
@@ -56,5 +58,18 @@ Bun.serve({
 });
 ```
 
-The default export is a zero-options plugin object for Bun's `bunfig.toml` loader; use the named
-`windrust(options?)` export when passing options to `Bun.build()`.
+The default export is a zero-options plugin object for Bun's `bunfig.toml` loader. For custom
+options, use the named `windrust(options?)` export. In serve mode, point
+`[serve.static].plugins` at a local module:
+
+```toml
+[serve.static]
+plugins = ["./windrust.plugin.ts"]
+```
+
+```ts
+// windrust.plugin.ts
+import { windrust } from "@windrust/bun";
+
+export default windrust({ serveEntrypoints: ["./index.html", "./about.html"] });
+```

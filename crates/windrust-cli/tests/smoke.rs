@@ -19,6 +19,23 @@ fn build_command_compiles_a_fixture() {
 }
 
 #[test]
+fn build_decodes_html_attribute_references_without_emitting_entity_fragments() {
+    let fixture = format!("{}/tests/fixtures/html-reference.html", env!("CARGO_MANIFEST_DIR"));
+    let output = Command::new(env!("CARGO_BIN_EXE_windrust"))
+        .args(["build", "--pretty", &fixture])
+        .output()
+        .expect("CLI binary should start");
+
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{diagnostics}");
+    assert!(diagnostics.is_empty(), "{diagnostics}");
+    let css = String::from_utf8(output.stdout).expect("CLI CSS should be UTF-8");
+    assert!(css.contains(".p-4 {"), "{css}");
+    assert!(css.contains("hover\\:bg-red-500"), "{css}");
+    assert!(css.contains(".m-2 {"), "{css}");
+}
+
+#[test]
 fn compatibility_option_rejects_misspellings_and_accepts_explicit_custom_labels() {
     for command in ["explain", "validate"] {
         let output = Command::new(env!("CARGO_BIN_EXE_windrust"))
@@ -85,6 +102,29 @@ fn build_command_uses_swc_for_tsx_helpers() {
     let css = String::from_utf8(output.stdout).expect("CLI CSS should be UTF-8");
     assert!(css.contains(".flex{display:flex;}"));
     assert!(css.contains(".p-4{padding:1rem;}"));
+}
+
+#[test]
+fn builds_do_not_turn_unknown_star_variants_into_unconditional_utilities() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        ("input.html", r#"<div class="*:p-4 flex"></div>"#),
+        ("input.vue", r#"<template><div class="*:p-4 flex"></div></template>"#),
+        ("input.tsx", r#"const card = <div className="*:p-4 flex" />;"#),
+    ] {
+        let input = root.path().join(name);
+        std::fs::write(&input, source).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_windrust"))
+            .args(["build", "--minify", "--stats"])
+            .arg(input)
+            .output()
+            .expect("CLI binary should start");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{name}: the unknown variant must produce a diagnostic");
+        assert!(output.stdout.is_empty(), "{name}: a failed build must not write CSS");
+        assert!(stderr.contains("unknown variant `*` [variant.unknown]"), "{name}: {stderr}");
+        assert!(stderr.contains("rules_generated=1 "), "{name}: only flex may resolve: {stderr}");
+    }
 }
 
 #[test]
@@ -307,4 +347,30 @@ fn explain_and_build_accept_warning_only_browser_diagnostics() {
     assert!(build.status.success());
     assert!(String::from_utf8_lossy(&build.stderr).contains("browser.unsupported"));
     assert!(String::from_utf8_lossy(&build.stdout).contains("field-sizing:content"));
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_source_discovered_during_directory_scan_warns_on_stderr() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("sources");
+    fs::create_dir(&directory).unwrap();
+    let target = temp.path().join("page.html");
+    fs::write(&target, r#"<div class="flex"></div>"#).unwrap();
+    let alias = directory.join("linked.html");
+    symlink(&target, &alias).unwrap();
+
+    let discovered =
+        Command::new(env!("CARGO_BIN_EXE_windrust")).arg("build").arg(&directory).output().unwrap();
+    assert!(discovered.status.success());
+    assert!(!String::from_utf8_lossy(&discovered.stdout).contains(".flex{"));
+    let notice = String::from_utf8_lossy(&discovered.stderr);
+    assert!(notice.contains("skipped linked source") && notice.contains("linked.html"), "{notice}");
+
+    let explicit =
+        Command::new(env!("CARGO_BIN_EXE_windrust")).arg("build").arg(&alias).output().unwrap();
+    assert!(explicit.status.success(), "{}", String::from_utf8_lossy(&explicit.stderr));
+    assert!(String::from_utf8_lossy(&explicit.stdout).contains(".flex{display:flex;}"));
 }

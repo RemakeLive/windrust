@@ -105,4 +105,8 @@ new plugin instance for a later build.
 
 To customize the theme, pass [configuration text](./CONFIGURATION.md) to the plugin,
 for example `windrust({ config: "@theme { --spacing-card: 1.125rem; }" })`.
+Authored CSS can use `@apply`, but stylesheet `@plugin` and `@source` directives
+fail with diagnostics. Merge declarative plugin definitions into the compiler
+config and import source files for discovery, or use the CLI for those stylesheet
+directives.
 See the [adapter reference](./ADAPTERS.md) for lifecycle details.

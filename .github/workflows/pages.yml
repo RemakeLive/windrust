@@ -30,7 +30,18 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: docs/package-lock.json
+      - name: Check docs use the latest published stable WindRust release
+        if: github.repository == 'RemakeLive/windrust'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          test -n "$latest"
+          node docs/scripts/check-wasm-pin.mjs "$latest"
       - run: npm ci --ignore-scripts
+        working-directory: docs
+      - name: Audit pinned docs dependencies
+        run: npm audit --audit-level=high
         working-directory: docs
       - run: npx --no-install playwright install --with-deps chromium --only-shell
         working-directory: docs

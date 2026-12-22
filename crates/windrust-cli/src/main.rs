@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    cell::{Ref, RefCell},
     collections::{BTreeMap, BTreeSet},
     env,
     error::Error,
@@ -608,6 +609,9 @@ fn handle_watch_batch(
     if rebuild_stylesheets {
         // A stylesheet can change plugins and source directives. Stage a
         // complete replacement and keep the current state through bad edits.
+        // A retry can see a different configuration even when it reuses the
+        // same stylesheet snapshot (e.g. config is repaired after a bad edit).
+        snapshot.authored_output.replace(None);
         let rebuilt = (|| {
             let mut replacement = make_compiler(options, snapshot)?;
             let mut replacement_known = BTreeMap::new();
@@ -692,6 +696,7 @@ fn watch_inputs(options: &Options, snapshot: &StylesheetSnapshot) -> Vec<(PathBu
         .chain(&snapshot.referenced)
         .chain(&options.config)
         .map(|path| (stable_path(path), path.is_dir()))
+        .chain(snapshot.input_aliases.iter().cloned().map(|path| (path, false)))
         .chain(
             snapshot
                 .restricted_dependencies
@@ -702,15 +707,30 @@ fn watch_inputs(options: &Options, snapshot: &StylesheetSnapshot) -> Vec<(PathBu
         .collect()
 }
 
-fn matches_watch(path: &Path, key: &Path, watches: &[(PathBuf, bool)]) -> bool {
+fn matches_watch(path: &Path, watches: &[(PathBuf, bool)]) -> bool {
     watches.iter().any(|(input, directory)| {
-        key == input
-            || path == input
+        path == input
             || (*directory
-                && key.strip_prefix(input).is_ok_and(|relative| !is_ignored_directory(relative)))
+                && path.strip_prefix(input).is_ok_and(|relative| {
+                    !is_ignored_directory(relative)
+                        && !path
+                            .ancestors()
+                            .take_while(|ancestor| *ancestor != input.as_path())
+                            .any(is_symbolic_link)
+                }))
             // A missing dependency may be created together with its parent tree.
-            || input.starts_with(key)
+            || input.starts_with(path)
     })
+}
+
+fn is_symbolic_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink())
+}
+
+fn link_entry(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    Some(fs::canonicalize(parent).ok()?.join(path.file_name()?))
 }
 
 fn subscription_root(path: &Path, directory: bool) -> (&Path, RecursiveMode) {
@@ -798,7 +818,7 @@ fn run_watch(options: Options) -> Result<(), CliError> {
                             && !path.file_name().is_some_and(|name| {
                                 name.to_string_lossy().starts_with(".windrust-output-")
                             })
-                            && matches_watch(path, &key, &watches)
+                            && matches_watch(path, &watches)
                     });
                 }
                 events.retain(|event| !event.paths.is_empty());
@@ -815,9 +835,10 @@ fn run_watch(options: Options) -> Result<(), CliError> {
                                 || current.entries.keys().any(|entry| entry.starts_with(&key))
                         })
                 });
-                let restricted_paths_changed = snapshot
-                    .as_ref()
-                    .is_some_and(StylesheetSnapshot::resolved_dependencies_changed);
+                let restricted_paths_changed = snapshot.as_ref().is_some_and(|current| {
+                    current.resolved_dependencies_changed()
+                        || current.resolved_input_targets_changed()
+                });
                 if styles_changed || restricted_paths_changed {
                     snapshot = None;
                     rebuild_stylesheets = true;
@@ -914,7 +935,7 @@ fn apply_watch_event(
         let is_file = path.is_file();
         let is_supported = is_supported_source(path);
 
-        if is_stylesheet(path) {
+        if is_stylesheet(path) || is_symbolic_link(path) {
             continue;
         }
 
@@ -952,6 +973,13 @@ struct StylesheetSnapshot {
     files: BTreeMap<PathBuf, StylesheetFile>,
     referenced: BTreeSet<PathBuf>,
     restricted_dependencies: BTreeMap<PathBuf, PathBuf>,
+    input_targets: BTreeMap<PathBuf, (PathBuf, bool)>,
+    input_aliases: BTreeSet<PathBuf>,
+    // Authored composition depends on this snapshot and active configuration,
+    // not on the candidates discovered in other source files.
+    authored_output: RefCell<Option<AuthoredStylesheetOutput>>,
+    #[cfg(test)]
+    authored_transforms: std::cell::Cell<usize>,
 }
 
 impl StylesheetSnapshot {
@@ -975,6 +1003,31 @@ impl StylesheetSnapshot {
             files: BTreeMap::new(),
             referenced: BTreeSet::new(),
             restricted_dependencies: BTreeMap::new(),
+            input_targets: options
+                .inputs
+                .iter()
+                .chain(&options.stylesheet_inputs)
+                .filter_map(|path| {
+                    let target = fs::canonicalize(path).ok()?;
+                    // Direct source files can be deleted and recreated incrementally.
+                    // Link targets, directories and authored stylesheets need a reload.
+                    let direct_source = target.is_file()
+                        && !is_stylesheet(&target)
+                        && !path.ancestors().any(is_symbolic_link);
+                    Some((path.clone(), (target, direct_source)))
+                })
+                .collect(),
+            input_aliases: options
+                .inputs
+                .iter()
+                .chain(&options.stylesheet_inputs)
+                .flat_map(|path| path.ancestors())
+                .filter(|path| is_symbolic_link(path))
+                .filter_map(link_entry)
+                .collect(),
+            authored_output: RefCell::new(None),
+            #[cfg(test)]
+            authored_transforms: std::cell::Cell::new(0),
         };
         for path in paths.into_iter().filter(|path| is_stylesheet(path)) {
             snapshot.load_file(&path)?;
@@ -1021,6 +1074,30 @@ impl StylesheetSnapshot {
                 .collect();
         }
         Ok(snapshot)
+    }
+
+    fn authored_output(&self, compiler: &mut Compiler) -> Ref<'_, AuthoredStylesheetOutput> {
+        if self.authored_output.borrow().is_none() {
+            #[cfg(test)]
+            self.authored_transforms.set(self.authored_transforms.get() + 1);
+            self.authored_output.replace(Some(transform_authored_stylesheets(compiler, self)));
+        }
+        Ref::map(self.authored_output.borrow(), |output| {
+            output.as_ref().expect("stylesheet output was initialized")
+        })
+    }
+
+    fn resolved_input_targets_changed(&self) -> bool {
+        self.input_targets.iter().any(|(path, (target, direct_source))| {
+            match fs::canonicalize(path) {
+                Ok(resolved) => &resolved != target,
+                Err(error) => {
+                    !direct_source
+                        || error.kind() != io::ErrorKind::NotFound
+                        || path.ancestors().any(is_symbolic_link)
+                }
+            }
+        })
     }
 
     fn resolved_dependencies_changed(&self) -> bool {
@@ -1146,16 +1223,10 @@ fn resolve_stylesheet_path(
     // Watch the symlink entries as well as the resolved target, so replacing a
     // link triggers revalidation even when the old target still exists.
     for ancestor in path.ancestors() {
-        if !fs::symlink_metadata(ancestor).is_ok_and(|metadata| metadata.is_symlink()) {
+        if !is_symbolic_link(ancestor) {
             continue;
         }
-        if let Some(alias) = ancestor
-            .parent()
-            .and_then(|parent| parent.canonicalize().ok())
-            .zip(ancestor.file_name())
-            .map(|(parent, name)| parent.join(name))
-            .filter(|alias| alias.starts_with(root))
-        {
+        if let Some(alias) = link_entry(ancestor).filter(|alias| alias.starts_with(root)) {
             dependencies.insert(alias);
         }
     }
@@ -1228,6 +1299,7 @@ fn reload_config(
     snapshot: &StylesheetSnapshot,
 ) -> Result<(), CliError> {
     compiler.replace_config(load_compiler_config(options, snapshot)?);
+    snapshot.authored_output.replace(None);
     Ok(())
 }
 
@@ -1309,42 +1381,50 @@ fn extract_candidates(
         Some("js") | Some("mjs") | Some("cjs") => extract_swc(content, SwcSourceKind::JavaScript)
             .map_err(|error| extraction_error(path, error))?
             .into_iter()
-            .map(|candidate| (candidate.raw(), candidate.span()))
+            .map(|candidate| (candidate.raw(), candidate.span(), false))
             .collect::<Vec<_>>(),
         Some("jsx") | Some("mjsx") | Some("cjsx") => extract_swc(content, SwcSourceKind::Jsx)
             .map_err(|error| extraction_error(path, error))?
             .into_iter()
-            .map(|candidate| (candidate.raw(), candidate.span()))
+            .map(|candidate| (candidate.raw(), candidate.span(), false))
             .collect::<Vec<_>>(),
         Some("ts") | Some("mts") | Some("cts") => extract_swc(content, SwcSourceKind::TypeScript)
             .map_err(|error| extraction_error(path, error))?
             .into_iter()
-            .map(|candidate| (candidate.raw(), candidate.span()))
+            .map(|candidate| (candidate.raw(), candidate.span(), false))
             .collect::<Vec<_>>(),
         Some("tsx") | Some("mtsx") | Some("ctsx") => extract_swc(content, SwcSourceKind::Tsx)
             .map_err(|error| extraction_error(path, error))?
             .into_iter()
-            .map(|candidate| (candidate.raw(), candidate.span()))
+            .map(|candidate| (candidate.raw(), candidate.span(), false))
             .collect::<Vec<_>>(),
         Some("vue") => extract_for_framework(content, Framework::Vue)
             .map_err(|error| extraction_error(path, error))?
             .into_iter()
-            .map(|candidate| (candidate.raw(), candidate.span()))
+            .map(|candidate| {
+                (candidate.raw(), candidate.span(), candidate.needs_html_attribute_decoding())
+            })
             .collect::<Vec<_>>(),
         Some("svelte") => extract_for_framework(content, Framework::Svelte)
             .map_err(|error| extraction_error(path, error))?
             .into_iter()
-            .map(|candidate| (candidate.raw(), candidate.span()))
+            .map(|candidate| {
+                (candidate.raw(), candidate.span(), candidate.needs_html_attribute_decoding())
+            })
             .collect::<Vec<_>>(),
         Some("astro") => extract_for_framework(content, Framework::Astro)
             .map_err(|error| extraction_error(path, error))?
             .into_iter()
-            .map(|candidate| (candidate.raw(), candidate.span()))
+            .map(|candidate| {
+                (candidate.raw(), candidate.span(), candidate.needs_html_attribute_decoding())
+            })
             .collect::<Vec<_>>(),
         _ => extract_for_framework(content, Framework::Html)
             .map_err(|error| extraction_error(path, error))?
             .into_iter()
-            .map(|candidate| (candidate.raw(), candidate.span()))
+            .map(|candidate| {
+                (candidate.raw(), candidate.span(), candidate.needs_html_attribute_decoding())
+            })
             .collect::<Vec<_>>(),
     };
     let mode = match extension.as_deref() {
@@ -1356,8 +1436,10 @@ fn extract_candidates(
     };
     Ok(candidates
         .into_iter()
-        .map(|(raw, span)| {
-            windrust_compiler::CandidateInput::new(raw, span).with_extraction_mode(mode)
+        .map(|(raw, span, html_attribute)| {
+            windrust_compiler::CandidateInput::new(raw, span)
+                .with_extraction_mode(mode)
+                .with_html_attribute(html_attribute)
         })
         .collect())
 }
@@ -1386,7 +1468,7 @@ fn emit_inner(
     watch: bool,
 ) -> Result<bool, CliError> {
     let result = compiler.build();
-    let stylesheet = transform_authored_stylesheets(compiler, snapshot);
+    let stylesheet = snapshot.authored_output(compiler);
     let failed = result
         .diagnostics()
         .iter()
@@ -1541,7 +1623,18 @@ fn collect_path(
     files: &mut BTreeMap<PathBuf, ()>,
 ) -> Result<(), CliError> {
     let output = output.map(stable_path);
-    let mut entries = WalkDir::new(path).follow_links(false).into_iter();
+    // WalkDir visits the target of an explicit directory link, but its root
+    // entry still reports a symlink. Resolve the input once so file and
+    // directory targets obey exactly the same checks as direct inputs.
+    let resolved;
+    let path = if is_symbolic_link(path) {
+        resolved = fs::canonicalize(path).map_err(|source| input_error(path, source))?;
+        validate_linked_input(path, &resolved)?;
+        resolved.as_path()
+    } else {
+        path
+    };
+    let mut entries = WalkDir::new(path).follow_links(false).follow_root_links(false).into_iter();
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|error| CliError::Io {
             path: error.path().map_or_else(|| path.to_owned(), Path::to_owned),
@@ -1563,14 +1656,43 @@ fn collect_path(
             entries.skip_current_dir();
             continue;
         }
-        if entry.file_type().is_file()
+        if entry.file_type().is_file() && is_supported_source(entry.path()) {
+            let target = stable_path(entry.path());
+            if output.as_ref() != Some(&target) {
+                files.insert(target, ());
+            }
+        } else if entry.depth() > 0
+            && entry.file_type().is_symlink()
             && is_supported_source(entry.path())
-            && output.as_ref().is_none_or(|output| stable_path(entry.path()) != *output)
         {
-            files.insert(stable_path(entry.path()), ());
+            // Do not silently expand a discovered symlink outside the input
+            // directory (particularly for an authored @source directory).
+            // Leave it untraversed and point callers to explicit inputs.
+            eprintln!(
+                "windrust: skipped linked source {}; pass it as an explicit input to follow it",
+                entry.path().display()
+            );
         }
     }
     Ok(())
+}
+
+fn validate_linked_input(alias: &Path, target: &Path) -> Result<(), CliError> {
+    let metadata = fs::metadata(target).map_err(|source| input_error(alias, source))?;
+    if metadata.is_dir() || (metadata.is_file() && is_supported_source(target)) {
+        Ok(())
+    } else {
+        Err(input_error(
+            alias,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "link target is not a supported source file or directory: {}",
+                    target.display()
+                ),
+            ),
+        ))
+    }
 }
 
 fn is_supported_source(path: &Path) -> bool {
@@ -2024,31 +2146,31 @@ mod tests {
     #[test]
     fn explicit_config_matches_watch_events_inside_an_ignored_directory() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
+        let root = temp.path().canonicalize().unwrap();
         let config = root.join("build/settings.json");
         fs::create_dir(config.parent().unwrap()).unwrap();
         fs::write(&config, "{}").unwrap();
-        let mut options = watch_test_options(root, root.join("out.css"));
+        let mut options = watch_test_options(&root, root.join("out.css"));
         options.config = Some(config.clone());
 
         let snapshot = StylesheetSnapshot::load(&options).unwrap();
         let watches = super::watch_inputs(&options, &snapshot);
-        assert!(super::matches_watch(&config, &stable_path(&config), &watches));
+        assert!(super::matches_watch(&config, &watches));
         let other = root.join("build/other.json");
-        assert!(!super::matches_watch(&other, &stable_path(&other), &watches));
+        assert!(!super::matches_watch(&other, &watches));
     }
 
     #[test]
     fn failed_stylesheet_snapshot_tracks_new_dependencies_for_recovery() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
+        let root = temp.path().canonicalize().unwrap();
         let project = root.join("project");
         let entry_dir = project.join("src");
         fs::create_dir_all(&entry_dir).unwrap();
         let entry = entry_dir.join("app.css");
         let output = root.join("out.css");
         let reference = project.join("shared/recipes.css");
-        let mut options = watch_test_options(root, output.clone());
+        let mut options = watch_test_options(&root, output.clone());
         options.inputs.clear();
         options.stylesheet_inputs.push(entry.clone());
         options.project_root = Some(stable_path(&project));
@@ -2078,16 +2200,12 @@ mod tests {
             (reference.parent().unwrap(), notify::RecursiveMode::NonRecursive)
         );
         fs::write(&reference, "@source unquoted;").unwrap();
-        assert!(super::matches_watch(
-            reference.parent().unwrap(),
-            &stable_path(reference.parent().unwrap()),
-            &watches,
-        ));
+        assert!(super::matches_watch(reference.parent().unwrap(), &watches));
         assert!(super::watch_snapshot(&options, &mut dependencies).unwrap().is_none());
         assert_eq!(fs::read_to_string(&output).unwrap(), last_good);
 
         fs::write(&reference, ".recipe { @apply p-8; }").unwrap();
-        assert!(super::matches_watch(&reference, &stable_path(&reference), &watches));
+        assert!(super::matches_watch(&reference, &watches));
         let repaired = super::watch_snapshot(&options, &mut dependencies).unwrap().unwrap();
         let event = Event::new(EventKind::Any).add_path(reference);
         assert!(super::handle_watch_batch(
@@ -2178,7 +2296,7 @@ mod tests {
         fs::write(outside.join("base.css"), ".recipe { @apply grid; }").unwrap();
         fs::remove_file(&alias).unwrap();
         symlink(&outside, &alias).unwrap();
-        assert!(super::matches_watch(&alias, &stable_path(&alias), &watches));
+        assert!(super::matches_watch(&alias, &watches));
         assert!(snapshot.resolved_dependencies_changed());
         assert!(super::watch_snapshot(&options, &mut Default::default()).unwrap().is_none());
 
@@ -2209,6 +2327,156 @@ mod tests {
             panic!("invalid directive should fail snapshot discovery");
         };
         assert!(error.to_string().contains("nested.css"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builds_explicit_linked_files_and_directories_without_following_nested_links() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let source_directory = temp.path().join("sources");
+        fs::create_dir(&source_directory).unwrap();
+        let file = source_directory.join("page.html");
+        fs::write(&file, r#"<div class="flex"></div>"#).unwrap();
+        let linked_file = temp.path().join("linked.html");
+        symlink(&file, &linked_file).unwrap();
+        let linked_directory = temp.path().join("linked-sources");
+        symlink(&source_directory, &linked_directory).unwrap();
+        let only_links = temp.path().join("only-links");
+        fs::create_dir(&only_links).unwrap();
+        symlink(&file, only_links.join("linked.html")).unwrap();
+        let output = temp.path().join("out.css");
+
+        for input in [linked_file, linked_directory] {
+            run(["build", input.to_str().unwrap(), "-o", output.to_str().unwrap()]).unwrap();
+            assert!(fs::read_to_string(&output).unwrap().contains(".flex{display:flex;}"));
+        }
+        assert!(collect_files(&[only_links], None).unwrap().is_empty());
+        let broken = temp.path().join("broken.html");
+        symlink(temp.path().join("missing.html"), &broken).unwrap();
+        let error = collect_files(std::slice::from_ref(&broken), None).unwrap_err();
+        assert!(error.to_string().contains("broken.html"));
+    }
+
+    #[test]
+    fn watch_removes_deleted_explicit_source_and_keeps_surviving_sources_live() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let first = root.join("first.html");
+        let second = root.join("second.html");
+        let output = root.join("out.css");
+        fs::write(&first, r#"<div class="flex"></div>"#).unwrap();
+        fs::write(&second, r#"<div class="grid"></div>"#).unwrap();
+        let mut options = watch_test_options(&first, output.clone());
+        options.inputs.push(second.clone());
+
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        let mut compiler = super::make_compiler(&options, &snapshot).unwrap();
+        let mut known = BTreeMap::new();
+        assert!(
+            refresh_sources(&mut compiler, &snapshot.inputs, Some(&output), &mut known).unwrap()
+        );
+        assert!(super::emit_watch(&mut compiler, &options, &snapshot).unwrap());
+        assert!(fs::read_to_string(&output).unwrap().contains(".flex{display:flex;}"));
+
+        let event = |path: &PathBuf| Event::new(EventKind::Any).add_path(path.clone());
+        fs::remove_file(&first).unwrap();
+        assert!(!snapshot.resolved_input_targets_changed());
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[event(&first)],
+            &options,
+            &mut known,
+            &snapshot,
+            false
+        )
+        .unwrap());
+        let css = fs::read_to_string(&output).unwrap();
+        assert!(!css.contains(".flex{"));
+        assert!(css.contains(".grid{display:grid;}"));
+
+        fs::write(&second, r#"<div class="block"></div>"#).unwrap();
+        assert!(!snapshot.resolved_input_targets_changed());
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[event(&second)],
+            &options,
+            &mut known,
+            &snapshot,
+            false
+        )
+        .unwrap());
+        let css = fs::read_to_string(&output).unwrap();
+        assert!(css.contains(".block{display:block;}"));
+        assert!(!css.contains(".grid{"));
+
+        fs::write(&first, r#"<div class="flex"></div>"#).unwrap();
+        assert!(!snapshot.resolved_input_targets_changed());
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[event(&first)],
+            &options,
+            &mut known,
+            &snapshot,
+            false
+        )
+        .unwrap());
+        assert!(fs::read_to_string(&output).unwrap().contains(".flex{display:flex;}"));
+        assert_eq!(known.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_tracks_explicit_link_replacements_but_not_recursive_links() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source_dir = root.join("src");
+        let output = root.join("out.css");
+        fs::create_dir(&source_dir).unwrap();
+        let first = root.join("first.html");
+        let second = root.join("second.html");
+        fs::write(&first, r#"<div class="flex"></div>"#).unwrap();
+        fs::write(&second, r#"<div class="grid"></div>"#).unwrap();
+        let alias = source_dir.join("explicit");
+        let discovered = source_dir.join("discovered.html");
+        symlink(&first, &alias).unwrap();
+        symlink(&second, &discovered).unwrap();
+        let discovered_dir = source_dir.join("discovered-directory");
+        let real_dir = root.join("examples");
+        fs::create_dir(&real_dir).unwrap();
+        fs::write(real_dir.join("sample.html"), r#"<div class="block"></div>"#).unwrap();
+        symlink(&real_dir, &discovered_dir).unwrap();
+
+        let mut options = watch_test_options(&source_dir, output.clone());
+        options.inputs.push(alias.clone());
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        let watches = super::watch_inputs(&options, &snapshot);
+        assert!(super::matches_watch(&alias, &watches));
+        assert!(!super::matches_watch(&discovered, &watches));
+        assert!(!super::matches_watch(&discovered_dir.join("sample.html"), &watches));
+        assert!(super::matches_watch(&first, &watches));
+
+        fs::remove_file(&alias).unwrap();
+        symlink(&second, &alias).unwrap();
+        assert!(snapshot.resolved_input_targets_changed());
+        let mut compiler = super::make_compiler(&options, &snapshot).unwrap();
+        let mut known = BTreeMap::new();
+        let rebuilt = StylesheetSnapshot::load(&options).unwrap();
+        assert!(!rebuilt.resolved_input_targets_changed());
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[Event::new(EventKind::Any).add_path(alias)],
+            &options,
+            &mut known,
+            &rebuilt,
+            true
+        )
+        .unwrap());
+        assert!(fs::read_to_string(output).unwrap().contains(".grid{display:grid;}"));
+        assert_eq!(known.into_keys().collect::<Vec<_>>(), vec![stable_path(&second)]);
     }
 
     #[test]
@@ -2428,6 +2696,119 @@ mod tests {
         let root = std::env::temp_dir().join(format!("windrust-cli-{name}-{suffix}"));
         fs::create_dir_all(&root).expect("test directory is created");
         root
+    }
+
+    #[test]
+    fn watch_reuses_authored_output_until_configuration_or_reference_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let stylesheet = root.join("style.css");
+        let reference = root.join("recipe.css");
+        let source = root.join("index.html");
+        let config = root.join("windrust.json");
+        let output = root.join("out.css");
+        fs::write(&stylesheet, r#"@reference "./recipe.css"; .page { @apply recipe; }"#).unwrap();
+        fs::write(&reference, ".recipe { @apply bg-brand; }").unwrap();
+        fs::write(&config, r#"{"theme":{"colors":{"brand":"red"}}}"#).unwrap();
+        fs::write(&source, r#"<div class="flex"></div>"#).unwrap();
+
+        let mut options = watch_test_options(root, output.clone());
+        options.config = Some(config.clone());
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        let mut compiler = super::make_compiler(&options, &snapshot).unwrap();
+        let mut known = BTreeMap::new();
+        assert!(
+            refresh_sources(&mut compiler, &snapshot.inputs, Some(&output), &mut known).unwrap()
+        );
+        assert!(super::emit_watch(&mut compiler, &options, &snapshot).unwrap());
+        assert_eq!(snapshot.authored_transforms.get(), 1);
+        assert!(fs::read_to_string(&output).unwrap().contains(".page{background-color:red;}"));
+
+        let event = |path| Event::new(EventKind::Any).add_path(path);
+        fs::write(&source, r#"<div class="grid"></div>"#).unwrap();
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[event(source)],
+            &options,
+            &mut known,
+            &snapshot,
+            false
+        )
+        .unwrap());
+        assert_eq!(snapshot.authored_transforms.get(), 1);
+        let css = fs::read_to_string(&output).unwrap();
+        assert!(css.contains(".page{background-color:red;}"));
+        assert!(css.contains(".grid{display:grid;}"));
+        assert!(!css.contains(".flex{"));
+
+        fs::write(&config, r#"{"theme":{"colors":{"brand":"blue"}}}"#).unwrap();
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[event(config)],
+            &options,
+            &mut known,
+            &snapshot,
+            false
+        )
+        .unwrap());
+        assert_eq!(snapshot.authored_transforms.get(), 2);
+        assert!(fs::read_to_string(&output).unwrap().contains(".page{background-color:blue;}"));
+
+        fs::write(&reference, ".recipe { @apply block; }").unwrap();
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[event(reference)],
+            &options,
+            &mut known,
+            &snapshot,
+            true
+        )
+        .unwrap());
+        assert_eq!(snapshot.authored_transforms.get(), 1);
+        assert!(fs::read_to_string(&output).unwrap().contains(".page{display:block;}"));
+    }
+
+    #[test]
+    fn stylesheet_rebuild_retries_with_repaired_configuration_on_the_same_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let stylesheet = root.join("style.css");
+        let config = root.join("windrust.json");
+        let output = root.join("out.css");
+        fs::write(&stylesheet, ".page { @apply bg-brand; }").unwrap();
+        fs::write(&config, "{}").unwrap();
+
+        let mut options = watch_test_options(root, output.clone());
+        options.config = Some(config.clone());
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        let mut compiler = Compiler::default();
+        let mut known = BTreeMap::new();
+        let event = |path| Event::new(EventKind::Any).add_path(path);
+        assert!(!super::handle_watch_batch(
+            &mut compiler,
+            &[event(stylesheet)],
+            &options,
+            &mut known,
+            &snapshot,
+            true
+        )
+        .unwrap());
+        assert!(!output.exists());
+        assert_eq!(snapshot.authored_transforms.get(), 1);
+
+        fs::write(&config, r#"{"theme":{"colors":{"brand":"blue"}}}"#).unwrap();
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[event(config)],
+            &options,
+            &mut known,
+            &snapshot,
+            true
+        )
+        .unwrap());
+        assert_eq!(snapshot.authored_transforms.get(), 2);
+        assert!(fs::read_to_string(output).unwrap().contains(".page{background-color:blue;}"));
     }
 
     #[test]

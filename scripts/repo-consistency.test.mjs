@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   packedFiles,
+  stripReleaseRootBinaries,
   validateNativeBinary,
   validateNativeLinks,
   validateNativePrepack
@@ -82,6 +83,7 @@ test("native root packing distinguishes local builds from assembled releases", (
   assert.throws(() => validateNativePrepack(partial, platforms, true), /must declare @windrust\/napi-darwin-arm64/);
   const assembled = { ...nativeRoot, optionalDependencies: { [linux.name]: linux.version, [darwin.name]: darwin.version } };
   assert.doesNotThrow(() => validateNativePrepack(assembled, platforms, false));
+  assert.throws(() => validateNativePrepack(assembled, platforms, true), /release root must not contain native binaries/);
   assert.throws(() => validateNativeLinks(assembled, [linux, { ...darwin, version: "0.0.9" }]), /same platform package version/);
 });
 
@@ -115,9 +117,26 @@ test("packed smoke requires the installed platform package even with a bundled n
 
   mkdirSync(dirname(platformAddon), { recursive: true });
   writeFileSync(platformAddon, "separate");
-  requireInstalledNativePlatform(project, platform);
+  assert.throws(() => requireInstalledNativePlatform(project, platform), /release root must not contain native binaries/);
+  requireInstalledNativePlatform(project, platform, { builtNative: true });
   assert.ok(!existsSync(rootAddon));
   assert.equal(readFileSync(platformAddon, "utf8"), "separate");
+});
+
+test("release assembly strips root binaries only after validating all assembled platform copies", (t) => {
+  const root = commandFixture(t);
+  const rootAddon = join(root, nativeBinary);
+  const platformAddon = join(root, "npm", "linux-x64-gnu", nativeBinary);
+  const assembled = { ...nativeRoot, optionalDependencies: { [linux.name]: linux.version } };
+  const platforms = [{ platform: "linux-x64-gnu", metadata: linux }];
+  writeFileSync(rootAddon, "original");
+  assert.throws(() => stripReleaseRootBinaries(root, assembled, platforms), /nonempty/);
+  assert.ok(existsSync(rootAddon));
+  mkdirSync(dirname(platformAddon), { recursive: true });
+  writeFileSync(platformAddon, "separately packed addon");
+  stripReleaseRootBinaries(root, assembled, platforms);
+  assert.ok(!existsSync(rootAddon));
+  assert.equal(readFileSync(platformAddon, "utf8"), "separately packed addon");
 });
 
 function wasmBindgenPin() {
@@ -411,7 +430,32 @@ test("release check rejects wrong or malformed wasm-bindgen CLI output before ge
     assert.equal(result.status, 1, output);
     assert.match(result.stderr, /FAIL WASM binding tool version/);
     assert.ok(!result.commands.some((command) => command.includes("build:bindings")), output);
+    assert.ok(!result.commands.some(([command, task, ...args]) =>
+      command === "cargo" && task === "build" && args.includes("windrust-wasm")), output);
   }
+});
+
+test("the docs WASM pin rejects stale releases and inconsistent lock data", (t) => {
+  const directory = commandFixture(t);
+  const script = join(directory, "scripts", "check-wasm-pin.mjs");
+  mkdirSync(dirname(script));
+  writeFileSync(script, readFileSync(join(root, "docs", "scripts", "check-wasm-pin.mjs")));
+  const name = "@windrust/wasm";
+  const version = "1.2.3";
+  const artifact = `https://github.com/RemakeLive/windrust/releases/download/v${version}/windrust-wasm-${version}.tgz`;
+  const devDependencies = { [name]: artifact };
+  writeFileSync(join(directory, "package.json"), JSON.stringify({ devDependencies }));
+  const lock = { packages: { "": { devDependencies }, [`node_modules/${name}`]: {
+    version, resolved: artifact, integrity: "sha512-fixture"
+  } } };
+  writeFileSync(join(directory, "package-lock.json"), JSON.stringify(lock));
+  const check = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: "utf8" });
+  assert.equal(check().status, 0);
+  assert.equal(check("v1.2.3").status, 0);
+  assert.match(check("v2.0.0").stderr, /latest published stable release/);
+  lock.packages[`node_modules/${name}`].version = "1.2.2";
+  writeFileSync(join(directory, "package-lock.json"), JSON.stringify(lock));
+  assert.match(check().stderr, /does not match/);
 });
 
 test("hosted benchmark comparison tolerates noise and gates significant regressions", (t) => {

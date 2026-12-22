@@ -4,6 +4,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import {
   createCompiler,
   formatDiagnostic,
+  unsupportedStylesheetDirectives,
   validateCompilerOptions,
   type BuildResult,
   type Compiler,
@@ -237,7 +238,9 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
           return null;
         }
         const result: StylesheetResult = activeCompiler().transformStylesheet(normalizedId, code, normalizedId);
-        const { errors, warnings } = formatDiagnostics(result.diagnostics);
+        const { errors, warnings } = formatDiagnostics([
+          ...result.diagnostics, ...unsupportedStylesheetDirectives(result, normalizedId)
+        ]);
         for (const warning of warnings) {
           this.warn(warning);
         }
@@ -282,7 +285,9 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
       if (isCss(normalizedId)) {
         if (context.event?.type !== "delete") {
           const result = activeCompiler().transformStylesheet(normalizedId, await context.read(), normalizedId);
-          reportHotUpdateDiagnostics(result.diagnostics, context);
+          reportHotUpdateDiagnostics([
+            ...result.diagnostics, ...unsupportedStylesheetDirectives(result, normalizedId)
+          ], context);
         }
         return context.modules;
       }

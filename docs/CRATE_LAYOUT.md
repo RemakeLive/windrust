@@ -60,7 +60,7 @@ No filesystem or JS runtime dependencies.
 
 ### `windrust-extractor`
 
-Conservative static extraction for quoted class attributes and framework template literals. The
+Conservative static extraction for class attributes and framework template literals. The
 default `script-extraction` Cargo feature enables SWC-backed class helper calls and Vue script-setup
 resolution. Set `default-features = false` on the extractor dependency to use template and text
 extraction without SWC. The extractor MUST NOT evaluate user code or own CSS semantics.

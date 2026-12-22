@@ -12,7 +12,7 @@
       "MANIFEST.json"
     ]
   },
-  "file_count": 350,
+  "file_count": 353,
   "files": [
     ".cargo/config.toml",
     ".gitattributes",
@@ -39,6 +39,7 @@
     "crates/windrust-cli/tests/fixtures/basic.html",
     "crates/windrust-cli/tests/fixtures/basic.tsx",
     "crates/windrust-cli/tests/fixtures/custom.json",
+    "crates/windrust-cli/tests/fixtures/html-reference.html",
     "crates/windrust-cli/tests/smoke.rs",
     "crates/windrust-compat/Cargo.toml",
     "crates/windrust-compat/src/lib.rs",
@@ -78,6 +79,7 @@
     "crates/windrust-protocol/Cargo.toml",
     "crates/windrust-protocol/src/lib.rs",
     "crates/windrust-scanner/Cargo.toml",
+    "crates/windrust-scanner/src/html_attribute.rs",
     "crates/windrust-scanner/src/lib.rs",
     "crates/windrust-span/Cargo.toml",
     "crates/windrust-span/src/lib.rs",
@@ -167,6 +169,7 @@
     "docs/roadmap/PHASE_4_BINDINGS_CLI.md",
     "docs/roadmap/PHASE_5_ADAPTERS.md",
     "docs/roadmap/PHASE_6_ECOSYSTEM.md",
+    "docs/scripts/check-wasm-pin.mjs",
     "docs/scripts/check.mjs",
     "docs/scripts/reference.mjs",
     "docs/templates/ADR_TEMPLATE.md",

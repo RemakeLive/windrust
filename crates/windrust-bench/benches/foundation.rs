@@ -214,6 +214,21 @@ fn benchmark_compiler(report: &mut Report) {
     report.measure("no-op-rebuild-in-65-file-project", 12, |_| {
         black_box(compiler.build());
     });
+
+    let mut editor = Compiler::new(CompilerConfig::new());
+    let document = (0..1_000)
+        .map(|index| format!(r#"<div class="w-[{index}px] gap-4 md:grid"></div>"#))
+        .collect::<String>();
+    editor
+        .update_source(SourceInput::new(SourceId::new("src/editor.html"), document))
+        .expect("editor fixture is valid");
+    black_box(editor.build());
+    report.measure("editor-document-full-output", 25, |_| {
+        black_box(editor.build());
+    });
+    report.measure("editor-document-diagnostics-only", 25, |_| {
+        black_box(editor.build_diagnostics());
+    });
 }
 
 fn benchmark_introspection(report: &mut Report) {

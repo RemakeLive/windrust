@@ -61,11 +61,11 @@ unit. This decorative bar assumes the actual progress is also shown as text. See
 ## Match the source format
 
 The [native CLI](./CLI.md) uses the file extension to choose an extractor. Give template files their
-usual extension and use quoted strings for class names.
+usual extension. Prefer quoted class lists or ordinary strings whose class names are written out as source text.
 
 | Input | Examples the CLI can read |
 | --- | --- |
-| HTML and HTM | `class="grid gap-4"` |
+| HTML and HTM | `class="grid gap-4"`, `class=p-4` |
 | Vue | `:class="{ 'font-bold': active }"`, `v-bind:class="['grid', 'gap-4']"` |
 | Svelte | `class:flex={wide}` |
 | Astro | `class:list={['p-4', active && 'font-bold']}` |
@@ -91,6 +91,15 @@ export function Session({ selected }: { selected: boolean }) {
 
 Here `p-4`, `font-bold` and `bg-gray-100` all reach the compiler. A string in a `title`
 attribute or a call to an unrelated function is not a reliable way to request CSS.
+Use complete class names in JavaScript source. The SWC extractor can split a literal at
+whitespace escapes, but skips literals containing other JavaScript escapes or line continuations
+rather than reporting a class whose spelling does not match its source span.
+
+Static HTML-like class attributes also support named and numeric character references.
+For example, <code>class="p&amp;#45;4&amp;Tab;hover&amp;colon;bg-red-500"</code> generates
+the same two classes as <code>class="p-4 hover:bg-red-500"</code>. Diagnostics retain
+offsets into the original encoded bytes. The generic text scanner does not interpret HTML
+references; JSX/JavaScript expressions and interactive editor hover are unaffected.
 
 ## Include extra sources with the CLI
 

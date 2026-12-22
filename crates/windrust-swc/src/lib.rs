@@ -195,11 +195,59 @@ fn extract_candidates(
     source_kind: SourceKind,
     include_jsx: bool,
 ) -> Result<Vec<ExtractedCandidate<'_>>, ExtractionError> {
-    validate_source_len(source.len()).map_err(ExtractionError::source_too_large)?;
     let (program, base) = parse_program(source, source_kind)?;
-    let mut visitor = CandidateVisitor::new(source, base, Bindings::collect(&program), include_jsx);
+    let bindings = Bindings::collect(&program);
+    collect_candidates(&program, base, &bindings, source, include_jsx)
+}
+
+fn collect_candidates<'source>(
+    program: &Program,
+    base: BytePos,
+    bindings: &Bindings,
+    source: &'source str,
+    include_jsx: bool,
+) -> Result<Vec<ExtractedCandidate<'source>>, ExtractionError> {
+    let mut visitor = CandidateVisitor::new(source, base, bindings, include_jsx);
     program.visit_with(&mut visitor);
     visitor.finish()
+}
+
+/// Parsed JavaScript-family source that can be shared by multiple editor queries.
+///
+/// All offsets and extracted spans are relative to the text originally passed to [`Self::parse`].
+#[derive(Debug)]
+pub struct ParsedSource {
+    source: std::sync::Arc<str>,
+    program: Program,
+    base: BytePos,
+    bindings: Bindings,
+}
+
+impl ParsedSource {
+    /// Parses source and records class-helper name resolution for subsequent queries.
+    pub fn parse(
+        source: impl Into<std::sync::Arc<str>>,
+        source_kind: SourceKind,
+    ) -> Result<Self, ExtractionError> {
+        let source = source.into();
+        let (program, base) = parse_program(&source, source_kind)?;
+        let bindings = Bindings::collect(&program);
+        Ok(Self { source, program, base, bindings })
+    }
+
+    /// Extracts candidates from the source text supplied to [`Self::parse`].
+    pub fn candidates(&self) -> Result<Vec<ExtractedCandidate<'_>>, ExtractionError> {
+        collect_candidates(&self.program, self.base, &self.bindings, &self.source, true)
+    }
+
+    /// Returns a static class list at the specified original source byte offset, if any.
+    #[must_use]
+    pub fn static_class_list_at_offset(&self, offset: u32) -> Option<String> {
+        let mut visitor =
+            ClassListVisitor { base: self.base, offset, bindings: &self.bindings, result: None };
+        self.program.visit_with(&mut visitor);
+        visitor.result
+    }
 }
 
 /// Returns the static class list at `offset`: the content of a JSX `class`/`className`
@@ -216,12 +264,7 @@ pub fn static_class_list_at_offset(
     source_kind: SourceKind,
     offset: u32,
 ) -> Result<Option<String>, ExtractionError> {
-    validate_source_len(source.len()).map_err(ExtractionError::source_too_large)?;
-    let (program, base) = parse_program(source, source_kind)?;
-    let mut visitor =
-        ClassListVisitor { base, offset, bindings: Bindings::collect(&program), result: None };
-    program.visit_with(&mut visitor);
-    Ok(visitor.result)
+    Ok(ParsedSource::parse(source, source_kind)?.static_class_list_at_offset(offset))
 }
 
 fn parse_program(
@@ -547,17 +590,22 @@ fn source_offset(span: SwcSpan, base: BytePos) -> Option<u32> {
     span.lo.0.checked_sub(base.0)
 }
 
-struct CandidateVisitor<'source> {
+struct CandidateVisitor<'source, 'bindings> {
     source: &'source str,
     base: BytePos,
-    bindings: Bindings,
+    bindings: &'bindings Bindings,
     include_jsx: bool,
     candidates: Vec<ExtractedCandidate<'source>>,
     error: Option<ExtractionError>,
 }
 
-impl<'source> CandidateVisitor<'source> {
-    fn new(source: &'source str, base: BytePos, bindings: Bindings, include_jsx: bool) -> Self {
+impl<'source, 'bindings> CandidateVisitor<'source, 'bindings> {
+    fn new(
+        source: &'source str,
+        base: BytePos,
+        bindings: &'bindings Bindings,
+        include_jsx: bool,
+    ) -> Self {
         Self { source, base, bindings, include_jsx, candidates: Vec::new(), error: None }
     }
 
@@ -591,8 +639,12 @@ impl<'source> CandidateVisitor<'source> {
             .source
             .get(start..end)
             .ok_or_else(|| ExtractionError::invalid_span(u32::try_from(start).ok()))?;
-        let scan_input =
-            if js_escape { mask_escaped_whitespace(region) } else { Cow::Borrowed(region) };
+        let scan_input = if js_escape {
+            let Some(input) = stable_literal_scan_input(region) else { return Ok(()) };
+            input
+        } else {
+            Cow::Borrowed(region)
+        };
         for token in scan_checked(&scan_input).map_err(ExtractionError::source_too_large)? {
             let local_start = usize::try_from(token.span().start())
                 .map_err(|_| ExtractionError::invalid_span(u32::try_from(start).ok()))?;
@@ -638,7 +690,7 @@ impl<'source> CandidateVisitor<'source> {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Bindings {
     aliases: BTreeMap<String, String>,
     namespaces: BTreeSet<String>,
@@ -914,6 +966,7 @@ fn is_class_attribute_name(name: &str) -> bool {
 
 #[derive(Clone, Copy)]
 enum ClassLiteral<'a> {
+    Identifier(SwcSpan, &'a str),
     Str(&'a Str),
     Template(&'a Tpl),
 }
@@ -921,6 +974,7 @@ enum ClassLiteral<'a> {
 impl ClassLiteral<'_> {
     fn span(self) -> SwcSpan {
         match self {
+            Self::Identifier(span, _) => span,
             Self::Str(value) => value.span,
             Self::Template(template) => template.span,
         }
@@ -928,6 +982,7 @@ impl ClassLiteral<'_> {
 
     fn content(self) -> Option<String> {
         match self {
+            Self::Identifier(_, name) => Some(name.to_owned()),
             Self::Str(value) => value.value.as_str().map(ToOwned::to_owned),
             Self::Template(template) => {
                 let mut content = String::new();
@@ -977,6 +1032,39 @@ fn jsx_spread_class_values(expression: &Expr) -> impl Iterator<Item = &Expr> {
         };
         name.filter(|name| is_class_attribute_name(name)).map(|_| property.value.as_ref())
     })
+}
+
+/// Finds statically visible identifier keys in class-valued Vue template object expressions.
+///
+/// Ranges refer to byte offsets in the original binding. Malformed expressions are ignored
+/// so callers may continue extracting other template attributes.
+pub fn vue_class_identifier_ranges(binding: &str) -> Vec<std::ops::Range<usize>> {
+    let wrapped = format!("({binding})");
+    let Ok((program, base)) = parse_program(&wrapped, SourceKind::TypeScript) else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::new();
+    for statement in vue::top_level_statements(&program) {
+        let swc_ecma_ast::Stmt::Expr(statement) = statement else { continue };
+        visit_class_literals(
+            &statement.expr,
+            ObjectClasses::Keys,
+            ClassPosition::Value,
+            0,
+            &mut |literal| {
+                if let ClassLiteral::Identifier(span, name) = literal {
+                    let Some(start) = span.lo.0.checked_sub(base.0 + 1) else { return };
+                    let Some(end) = span.hi.0.checked_sub(base.0 + 1) else { return };
+                    let range = start as usize..end as usize;
+                    // Do not use escaped identifier spellings as literal class names.
+                    if binding.get(range.clone()) == Some(name) {
+                        ranges.push(range);
+                    }
+                }
+            },
+        );
+    }
+    ranges
 }
 
 #[derive(Clone, Copy)]
@@ -1051,17 +1139,21 @@ fn visit_class_literals<'a>(
         Expr::Object(object) if position == ClassPosition::Value => {
             for property in &object.props {
                 let PropOrSpread::Prop(property) = property else { continue };
-                let Prop::KeyValue(property) = property.as_ref() else { continue };
-                match objects {
-                    ObjectClasses::Keys => {
-                        if let PropName::Str(key) = &property.key {
-                            visit(ClassLiteral::Str(key));
+                match (objects, property.as_ref()) {
+                    (ObjectClasses::Keys, Prop::KeyValue(property)) => match &property.key {
+                        PropName::Str(key) => visit(ClassLiteral::Str(key)),
+                        PropName::Ident(key) => {
+                            visit(ClassLiteral::Identifier(key.span, key.sym.as_ref()))
                         }
+                        _ => {}
+                    },
+                    (ObjectClasses::Keys, Prop::Shorthand(key)) => {
+                        visit(ClassLiteral::Identifier(key.span, key.sym.as_ref()));
                     }
-                    ObjectClasses::Values => {
+                    (ObjectClasses::Values, Prop::KeyValue(property)) => {
                         visit_class_literals(&property.value, objects, position, depth + 1, visit)
                     }
-                    ObjectClasses::Ignore => {}
+                    _ => {}
                 }
             }
         }
@@ -1078,7 +1170,7 @@ fn helper_objects(helper: &str) -> ObjectClasses {
     }
 }
 
-impl Visit for CandidateVisitor<'_> {
+impl Visit for CandidateVisitor<'_, '_> {
     fn visit_call_expr(&mut self, node: &CallExpr) {
         if let Some(helper) = self.bindings.helper(node) {
             let objects = helper_objects(helper);
@@ -1120,7 +1212,7 @@ impl Visit for CandidateVisitor<'_> {
     }
 }
 
-impl CandidateVisitor<'_> {
+impl CandidateVisitor<'_, '_> {
     fn add_jsx_class_expression(&mut self, expression: &Expr) {
         visit_class_literals(
             expression,
@@ -1135,14 +1227,14 @@ impl CandidateVisitor<'_> {
     }
 }
 
-struct ClassListVisitor {
+struct ClassListVisitor<'bindings> {
     base: BytePos,
     offset: u32,
-    bindings: Bindings,
+    bindings: &'bindings Bindings,
     result: Option<String>,
 }
 
-impl ClassListVisitor {
+impl ClassListVisitor<'_> {
     fn contains(&self, span: SwcSpan) -> bool {
         let start = span.lo.0.saturating_sub(self.base.0);
         let end = span.hi.0.saturating_sub(self.base.0);
@@ -1166,7 +1258,7 @@ impl ClassListVisitor {
     }
 }
 
-impl Visit for ClassListVisitor {
+impl Visit for ClassListVisitor<'_> {
     fn visit_jsx_attr_or_spread(&mut self, node: &JSXAttrOrSpread) {
         if let (None, JSXAttrOrSpread::SpreadElement(spread)) = (&self.result, node) {
             if self.contains(spread.expr.span()) {
@@ -1235,15 +1327,16 @@ impl Visit for ClassListVisitor {
     }
 }
 
-// Replace JS whitespace escapes with space bytes of the same length. Scanning can split
-// classes at those positions without losing the link to the original source.
-fn mask_escaped_whitespace(source: &str) -> Cow<'_, str> {
+// Replace JS whitespace escapes with space bytes of the same length so unchanged
+// candidates keep exact source spans. A non-whitespace escape or line continuation
+// changes the candidate spelling; don't pass an unrepresentable literal to the compiler.
+fn stable_literal_scan_input(source: &str) -> Option<Cow<'_, str>> {
     let mut masked = None::<Vec<u8>>;
     let mut cursor = 0;
     while let Some(relative) = source[cursor..].find('\\') {
         let escape = cursor + relative;
         let start = escape + 1;
-        let Some(first) = source[start..].chars().next() else { break };
+        let first = source[start..].chars().next()?;
         let end = start + first.len_utf8();
         let (value, end) = match first {
             'x' => decode_hex_escape(source, end, 2).unwrap_or((first, end)),
@@ -1264,19 +1357,20 @@ fn mask_escaped_whitespace(source: &str) -> Cow<'_, str> {
             't' => ('\t', end),
             'f' => ('\x0c', end),
             'v' => ('\x0b', end),
-            // A raw line terminator after a backslash is a JS line continuation.
-            '\r' | '\n' | '\u{2028}' | '\u{2029}' => {
-                cursor = end;
-                continue;
-            }
+            // A line continuation is removed, not converted to whitespace.
+            '\r' | '\n' | '\u{2028}' | '\u{2029}' => return None,
             _ => (first, end),
         };
-        if value.is_whitespace() || value == '\u{feff}' {
-            masked.get_or_insert_with(|| source.as_bytes().to_vec())[escape..end].fill(b' ');
+        if !value.is_whitespace() && value != '\u{feff}' {
+            return None;
         }
+        masked.get_or_insert_with(|| source.as_bytes().to_vec())[escape..end].fill(b' ');
         cursor = end;
     }
-    masked.and_then(|bytes| String::from_utf8(bytes).ok()).map_or(Cow::Borrowed(source), Cow::Owned)
+    match masked {
+        Some(bytes) => String::from_utf8(bytes).ok().map(Cow::Owned),
+        None => Some(Cow::Borrowed(source)),
+    }
 }
 
 fn decode_hex_escape(source: &str, start: usize, length: usize) -> Option<(char, usize)> {
@@ -1673,9 +1767,27 @@ mod tests {
     }
 
     #[test]
-    fn escaped_backslashes_and_direct_jsx_attributes_keep_literal_escape_text() {
-        assert_eq!(raws(r#"clsx("p-4\\np-8")"#, SourceKind::JavaScript), vec![r"p-4\\np-8"]);
+    fn js_nonwhitespace_escapes_never_emit_incorrect_raw_candidates() {
+        let source = r#"clsx("p-\x2d4", "p-\u{34}", "before:content-[\"x\"]", "p-4\\np-8",`p-\u0034`,
+            "p-\
+4", 'grid');"#;
+        assert_eq!(raws(source, SourceKind::JavaScript), ["grid"]);
+    }
+
+    #[test]
+    fn direct_jsx_attributes_still_follow_html_backslash_rules() {
         assert_eq!(raws(r#"<div className="p-4\np-8" />"#, SourceKind::Jsx), vec![r"p-4\np-8"]);
+    }
+
+    #[test]
+    fn class_helpers_extract_identifier_keys_only_for_key_style_objects() {
+        assert_eq!(
+            raws(
+                "clsx({active, hidden: false}); twMerge({ignored: flag}); cva({variant: 'flex'});",
+                SourceKind::JavaScript
+            ),
+            ["active", "hidden", "flex"],
+        );
     }
 
     #[test]

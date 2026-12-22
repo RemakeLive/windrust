@@ -59,6 +59,8 @@ pub struct JsCandidate {
     pub end: u32,
     /// Extraction mode that produced this candidate.
     pub extraction_mode: Option<String>,
+    /// Whether the exact source slice contains HTML attribute character references.
+    pub html_attribute: Option<bool>,
 }
 
 fn candidate_offset(object: &Object<'_>, name: &str) -> Result<u32> {
@@ -224,7 +226,10 @@ impl Compiler {
                             ));
                         }
                         for key in Object::keys(&object)? {
-                            if !matches!(key.as_str(), "raw" | "start" | "end" | "extractionMode") {
+                            if !matches!(
+                                key.as_str(),
+                                "raw" | "start" | "end" | "extractionMode" | "htmlAttribute"
+                            ) {
                                 return Err(Error::new(
                                     Status::InvalidArg,
                                     format!("unknown field `{key}` in candidate"),
@@ -236,6 +241,7 @@ impl Compiler {
                             start: candidate_offset(&object, "start")?,
                             end: candidate_offset(&object, "end")?,
                             extraction_mode: object.get_named_property("extractionMode")?,
+                            html_attribute: object.get_named_property("htmlAttribute")?,
                         })
                     })
                     .collect::<Result<Vec<_>>>()
@@ -263,7 +269,8 @@ impl Compiler {
                     let span = Span::new(candidate.start, candidate.end).ok_or_else(|| {
                         Error::new(Status::InvalidArg, "candidate span is not ordered")
                     })?;
-                    let input = CandidateInput::new(candidate.raw, span);
+                    let input = CandidateInput::new(candidate.raw, span)
+                        .with_html_attribute(candidate.html_attribute.unwrap_or(false));
                     match candidate.extraction_mode.as_deref() {
                         None => Ok(input),
                         Some(name) => ExtractionMode::parse(name)
@@ -299,21 +306,29 @@ impl Compiler {
             SourceKind::JavaScript(kind) => extract_swc(&content, kind)
                 .map_err(|error| Error::new(Status::InvalidArg, error.to_string()))?
                 .into_iter()
-                .map(|candidate| (candidate.raw(), candidate.span(), ExtractionMode::Ast))
+                .map(|candidate| (candidate.raw(), candidate.span(), ExtractionMode::Ast, false))
                 .collect::<Vec<_>>(),
             SourceKind::Framework(framework) => extract_for_framework(&content, framework)
                 .map_err(|error| Error::new(Status::InvalidArg, error.to_string()))?
                 .into_iter()
-                .map(|candidate| (candidate.raw(), candidate.span(), ExtractionMode::Static))
+                .map(|candidate| {
+                    (
+                        candidate.raw(),
+                        candidate.span(),
+                        ExtractionMode::Static,
+                        candidate.needs_html_attribute_decoding(),
+                    )
+                })
                 .collect(),
         };
         Ok(candidates
             .into_iter()
-            .map(|(raw, span, mode)| JsCandidate {
+            .map(|(raw, span, mode, html_attribute)| JsCandidate {
                 raw: raw.to_owned(),
                 start: span.start(),
                 end: span.end(),
                 extraction_mode: Some(mode.as_str().to_owned()),
+                html_attribute: html_attribute.then_some(true),
             })
             .collect())
     }
@@ -525,6 +540,32 @@ mod tests {
     }
 
     #[test]
+    fn html_attribute_runtime_classes_roundtrip_through_native_candidates() {
+        let mut compiler = Compiler::new(None, None, None).unwrap();
+        let source = r#"<div class="p&#45;4&Tab;hover&colon;bg-red-500">"#;
+        let candidates =
+            compiler.extract_candidates(source.to_owned(), Some("index.html".to_owned())).unwrap();
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| (candidate.raw.as_str(), candidate.html_attribute))
+                .collect::<Vec<_>>(),
+            [("p&#45;4", Some(true)), ("hover&colon;bg-red-500", Some(true))]
+        );
+        compiler
+            .update_source_inputs(
+                "index".to_owned(),
+                source.to_owned(),
+                Some("index.html".to_owned()),
+                Some(candidates),
+            )
+            .unwrap();
+        let css = compiler.build().css;
+        assert!(css.contains(".p-4"), "{css}");
+        assert!(css.contains("hover\\:bg-red-500"), "{css}");
+    }
+
+    #[test]
     fn invalid_supplied_candidates_leave_the_last_valid_source_active() {
         let mut compiler = Compiler::new(None, None, None).expect("default compiler");
         let id = String::from("src/app.html");
@@ -547,6 +588,7 @@ mod tests {
                         start,
                         end,
                         extraction_mode: Some(mode.to_owned()),
+                        html_attribute: None,
                     }]),
                 )
                 .expect_err("invalid candidate is rejected");

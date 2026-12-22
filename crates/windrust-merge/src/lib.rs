@@ -34,23 +34,26 @@ pub fn merge_classes(input: &str, theme: &Theme, registry: &UtilityRegistry) -> 
 
     let classes =
         tokens.iter().map(|token| ClassDimensions::new(token, theme, registry)).collect::<Vec<_>>();
-    let mut covered_by_scope = HashMap::<String, HashSet<String>>::new();
+    let mut covered_by_scope = HashMap::<&str, ScopeCoverage<'_>>::new();
     let mut keep = vec![true; classes.len()];
 
     for index in (0..classes.len()).rev() {
         let Some(class) = classes[index].as_ref() else {
             continue;
         };
-        let covered = covered_by_scope.entry(class.scope.clone()).or_default();
+        let covered = covered_by_scope.entry(&class.scope).or_default();
         if class
             .outline_style_dimension
             .as_ref()
-            .is_some_and(|dimension| covered.contains(dimension))
+            .is_some_and(|dimension| covered.direct.contains(dimension.as_str()))
             || class.dimensions.iter().all(|dimension| dimension_covered(covered, dimension))
         {
             keep[index] = false;
         } else {
-            covered.extend(class.coverage.iter().cloned());
+            covered.direct.extend(class.coverage.iter().map(String::as_str));
+            if class.safe_cross_edge_source {
+                covered.cross_edges.extend(class.dimensions.iter().map(String::as_str));
+            }
         }
     }
 
@@ -62,12 +65,19 @@ pub fn merge_classes(input: &str, theme: &Theme, registry: &UtilityRegistry) -> 
         .join(" ")
 }
 
+#[derive(Default)]
+struct ScopeCoverage<'a> {
+    direct: HashSet<&'a str>,
+    cross_edges: HashSet<&'a str>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ClassDimensions {
     scope: String,
     dimensions: HashSet<String>,
     coverage: HashSet<String>,
     outline_style_dimension: Option<String>,
+    safe_cross_edge_source: bool,
 }
 
 impl ClassDimensions {
@@ -94,12 +104,19 @@ impl ClassDimensions {
             .flat_map(declaration_dimensions)
             .map(|dimension| format!("{target}|{dimension}"))
             .collect();
-        let mut coverage: HashSet<String> = resolved
-            .declarations()
-            .iter()
-            .flat_map(declaration_coverage)
-            .map(|dimension| format!("{target}|{dimension}"))
-            .collect();
+        let mut coverage = dimensions.clone();
+        for declaration in resolved.declarations() {
+            add_physical_shorthand_coverage(&mut coverage, &target, declaration.property());
+        }
+        let safe_cross_edge_source = candidate.utility().arbitrary_property().is_none()
+            && !matches!(
+                candidate.utility().value(),
+                Some(
+                    ValueAst::Arbitrary { .. }
+                        | ValueAst::TypedArbitrary { .. }
+                        | ValueAst::CustomProperty { .. }
+                )
+            );
         if builtin_container {
             dimensions.insert("container-responsive-max-widths".to_owned());
             coverage.insert("container-responsive-max-widths".to_owned());
@@ -115,7 +132,7 @@ impl ClassDimensions {
             coverage.insert(format!("{target}|--tw-gradient-stops"));
             coverage.insert(format!("{target}|--tw-gradient-via-stops"));
         }
-        Some(Self { scope, dimensions, coverage, outline_style_dimension })
+        Some(Self { scope, dimensions, coverage, outline_style_dimension, safe_cross_edge_source })
     }
 }
 
@@ -174,19 +191,85 @@ fn outline_style_group(candidate: &CandidateAst<'_>) -> Option<&'static str> {
         _ => None,
     }
 }
-fn dimension_covered(covered: &HashSet<String>, dimension: &str) -> bool {
-    if covered.contains(dimension) {
+fn dimension_covered(covered: &ScopeCoverage<'_>, dimension: &str) -> bool {
+    if covered.direct.contains(dimension) {
         return true;
     }
     let Some((target, property)) = dimension.split_once('|') else { return false };
-    let prefix = match property {
-        "margin-inline" | "margin-inline-start" | "margin-inline-end" => "margin",
-        "padding-inline" | "padding-inline-start" | "padding-inline-end" => "padding",
-        _ => return false,
+    let Some((family, side, suffix)) = edge_dimension(property) else { return false };
+    // Which physical side an inline/block edge represents depends on writing mode and
+    // direction. Only a complete opposite set is guaranteed to cover the dimension.
+    let opposite = if side.contains('-') {
+        ["top", "right", "bottom", "left"]
+    } else {
+        ["inline-start", "inline-end", "block-start", "block-end"]
     };
-    ["top", "right", "bottom", "left"]
-        .iter()
-        .all(|side| covered.contains(&format!("{target}|{prefix}-{side}")))
+    opposite.iter().all(|opposite_side| {
+        covered
+            .cross_edges
+            .contains(format!("{target}|{}", edge_property(family, opposite_side, suffix)).as_str())
+    })
+}
+
+fn edge_dimension(property: &str) -> Option<(&str, &str, &str)> {
+    const SIDES: &[&str] = &[
+        "top",
+        "right",
+        "bottom",
+        "left",
+        "inline-start",
+        "inline-end",
+        "block-start",
+        "block-end",
+    ];
+    if SIDES[..4].contains(&property) {
+        return Some(("inset", property, ""));
+    }
+    for family in ["margin", "padding", "inset", "scroll-margin", "scroll-padding", "border"] {
+        let Some(tail) = property.strip_prefix(family).and_then(|tail| tail.strip_prefix('-'))
+        else {
+            continue;
+        };
+        if family == "border" {
+            for suffix in ["width", "style", "color"] {
+                if let Some(side) =
+                    tail.strip_suffix(suffix).and_then(|tail| tail.strip_suffix('-'))
+                {
+                    if SIDES.contains(&side) {
+                        return Some((family, side, suffix));
+                    }
+                }
+            }
+        } else if SIDES.contains(&tail) {
+            return Some((family, tail, ""));
+        }
+    }
+    None
+}
+
+fn edge_property(family: &str, side: &str, suffix: &str) -> String {
+    if family == "inset" && !side.contains('-') {
+        side.to_owned()
+    } else if suffix.is_empty() {
+        format!("{family}-{side}")
+    } else {
+        format!("{family}-{side}-{suffix}")
+    }
+}
+
+// Preserve existing direct coverage from a single physical shorthand to logical edges.
+// Composite cross-edge coverage is separately gated on known utility values.
+fn add_physical_shorthand_coverage(coverage: &mut HashSet<String>, target: &str, property: &str) {
+    let (family, suffix) = match property {
+        "margin" | "padding" | "inset" | "scroll-margin" | "scroll-padding" => (property, ""),
+        "border-width" => ("border", "width"),
+        "border-style" => ("border", "style"),
+        "border-color" => ("border", "color"),
+        _ => return,
+    };
+    for side in ["inline-start", "inline-end", "block-start", "block-end"] {
+        coverage.insert(format!("{target}|{}", edge_property(family, side, suffix)));
+    }
 }
 
 fn selector_target(selector: &str) -> &str {
@@ -243,15 +326,39 @@ fn selector_target(selector: &str) -> &str {
 }
 
 fn declaration_dimensions(declaration: &CssDeclaration) -> Vec<String> {
-    declaration_dimension_names(declaration.property(), false)
+    declaration_dimension_names(declaration.property())
 }
 
-fn declaration_coverage(declaration: &CssDeclaration) -> Vec<String> {
-    declaration_dimension_names(declaration.property(), true)
+fn logical_shorthand(property: &str) -> Option<(&str, &str, &str)> {
+    let (base, suffix) = match property.strip_prefix("border-") {
+        Some(_) => property.rsplit_once('-')?,
+        None => (property, ""),
+    };
+    if !matches!(suffix, "" | "width" | "style" | "color") {
+        return None;
+    }
+    let (family, axis) = base.rsplit_once('-')?;
+    if !matches!(axis, "inline" | "block")
+        || !matches!(
+            family,
+            "margin" | "padding" | "inset" | "scroll-margin" | "scroll-padding" | "border"
+        )
+    {
+        return None;
+    }
+    Some((family, axis, suffix))
 }
 
-fn declaration_dimension_names(property: &str, coverage: bool) -> Vec<String> {
-    let mut dimensions: Vec<String> = match property {
+fn declaration_dimension_names(property: &str) -> Vec<String> {
+    // Expand logical shorthands into their individual logical edges, so a combination of
+    // inline/block longhands can replace a shorthand without assuming one writing mode.
+    if let Some((family, axis, suffix)) = logical_shorthand(property) {
+        return ["start", "end"]
+            .into_iter()
+            .map(|side| edge_property(family, &format!("{axis}-{side}"), suffix))
+            .collect();
+    }
+    match property {
         "--tw-gradient-from" => vec!["gradient-from".to_owned()],
         "--tw-gradient-via" => vec!["gradient-via".to_owned()],
         "--tw-gradient-to" => vec!["gradient-to".to_owned()],
@@ -267,8 +374,6 @@ fn declaration_dimension_names(property: &str, coverage: bool) -> Vec<String> {
             .map(str::to_owned)
             .collect(),
         "inset" => ["top", "right", "bottom", "left"].into_iter().map(str::to_owned).collect(),
-        "inset-inline" => ["inset-inline-start", "inset-inline-end"].map(str::to_owned).to_vec(),
-        "inset-block" => ["inset-block-start", "inset-block-end"].map(str::to_owned).to_vec(),
         "border-width" | "border-style" | "border-color" => {
             let kind = property.strip_prefix("border-").unwrap_or_default();
             ["top", "right", "bottom", "left"]
@@ -305,64 +410,7 @@ fn declaration_dimension_names(property: &str, coverage: bool) -> Vec<String> {
         }
         "grid-row" => ["grid-row-start", "grid-row-end"].into_iter().map(str::to_owned).collect(),
         _ => vec![property.to_owned()],
-    };
-    if coverage {
-        match property {
-            "inset" => dimensions.extend(
-                [
-                    "inset-inline",
-                    "inset-block",
-                    "inset-inline-start",
-                    "inset-inline-end",
-                    "inset-block-start",
-                    "inset-block-end",
-                ]
-                .into_iter()
-                .map(str::to_owned),
-            ),
-            "margin" => dimensions.extend(
-                [
-                    "margin-inline",
-                    "margin-block",
-                    "margin-inline-start",
-                    "margin-inline-end",
-                    "margin-block-start",
-                    "margin-block-end",
-                ]
-                .into_iter()
-                .map(str::to_owned),
-            ),
-            "padding" => dimensions.extend(
-                [
-                    "padding-inline",
-                    "padding-block",
-                    "padding-inline-start",
-                    "padding-inline-end",
-                    "padding-block-start",
-                    "padding-block-end",
-                ]
-                .into_iter()
-                .map(str::to_owned),
-            ),
-            "scroll-margin" | "scroll-padding" => {
-                for side in
-                    ["inline", "block", "inline-start", "inline-end", "block-start", "block-end"]
-                {
-                    dimensions.push(format!("{property}-{side}"));
-                }
-            }
-            "border-width" | "border-style" | "border-color" => {
-                let kind = property.strip_prefix("border-").unwrap_or_default();
-                for side in
-                    ["inline", "block", "inline-start", "inline-end", "block-start", "block-end"]
-                {
-                    dimensions.push(format!("border-{side}-{kind}"));
-                }
-            }
-            _ => {}
-        }
     }
-    dimensions
 }
 
 #[cfg(test)]
@@ -468,6 +516,35 @@ mod tests {
                 format!("{full} {part}"),
                 "{physical} {logical}"
             );
+        }
+    }
+
+    #[test]
+    fn complete_logical_and_physical_edges_replace_one_another_but_partial_sets_do_not() {
+        assert_eq!(merge("ms-4 my-2 mx-2"), "my-2 mx-2");
+        assert_eq!(merge("start-4 top-2 right-2 bottom-2 left-2"), "top-2 right-2 bottom-2 left-2");
+        assert_eq!(
+            merge("[scroll-margin-block:1px] scroll-mx-2 scroll-my-2"),
+            "scroll-mx-2 scroll-my-2"
+        );
+        assert_eq!(
+            merge("[border-inline-start-width:1px] border-t-2 border-r-2 border-b-2 border-l-2"),
+            "border-t-2 border-r-2 border-b-2 border-l-2"
+        );
+        assert_eq!(merge("scroll-m-4 scroll-mx-2 scroll-my-2"), "scroll-mx-2 scroll-my-2");
+        assert_eq!(merge("ms-4 mx-2"), "ms-4 mx-2");
+        assert_eq!(merge("p-4 [padding-inline:1rem]"), "p-4 [padding-inline:1rem]");
+        assert_eq!(merge("hover:ms-4 my-2 mx-2"), "hover:ms-4 my-2 mx-2");
+    }
+
+    #[test]
+    fn arbitrary_composite_edges_do_not_claim_cross_domain_coverage() {
+        for input in [
+            "pt-4 [padding-inline:invalid] [padding-block:invalid]",
+            "ms-4 mx-[invalid] my-[invalid]",
+            "scroll-mt-4 scroll-mx-(--x) scroll-my-(--y)",
+        ] {
+            assert_eq!(merge(input), input);
         }
     }
 

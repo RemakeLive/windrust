@@ -44,6 +44,8 @@ export interface JsCandidate {
   end: number
   /** Extraction mode that produced this candidate. */
   extractionMode?: string
+  /** Whether the exact source slice contains HTML attribute character references. */
+  htmlAttribute?: boolean
 }
 
 /** A diagnostic returned across the N-API boundary. */

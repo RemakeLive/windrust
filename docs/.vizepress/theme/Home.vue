@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { withBase } from '@remakelive/vizepress'
 import Compiler from './Compiler.vue'
+import docsPackage from '../../package.json'
+
+const releaseAsset = new URL(docsPackage.devDependencies['@windrust/wasm'])
+const releaseTag = releaseAsset.pathname.split('/').at(-2)
+const releasePage = new URL(`../../tag/${releaseTag}`, releaseAsset).href
 
 const paths = [
   {
@@ -25,8 +30,8 @@ const paths = [
         <path v-for="i in 28" :key="i" :d="`M0 ${400+i*3} C 340 ${420-i*6}, 330 ${100+i*17}, 620 ${170+i*8} S 860 ${470-i*17}, 1200 ${36+i*7}`" />
       </svg>
       <div class="wr-intro">
-        <a class="wr-version" href="https://github.com/RemakeLive/windrust/releases/tag/v0.2.0">
-          <span>v0.2.0</span> Release notes ↗
+        <a class="wr-version" :href="releasePage">
+          <span>{{ releaseTag }}</span> Release notes ↗
         </a>
         <h1>Utility CSS,<br><em>compiled in Rust.</em></h1>
         <p>Turn class names into deterministic CSS. Start with a single HTML file or bring WindRust into your existing build.</p>

@@ -7,10 +7,11 @@ import { npmCommand } from "./lib/npm.mjs";
 import { packCurrentNativePlatform, requireInstalledNativePlatform } from "./lib/packed-native.mjs";
 
 const npm = npmCommand();
+const builtNative = process.argv.includes("--built-native");
 const root = mkdtempSync(join(tmpdir(), "windrust-packed-bun-"));
 
 try {
-  const platform = packCurrentNativePlatform(root, { builtNative: process.argv.includes("--built-native") });
+  const platform = packCurrentNativePlatform(root, { builtNative });
   const napiTarball = pack("@windrust/napi");
   const nodeTarball = pack("@windrust/node");
   const bunTarball = pack("@windrust/bun");
@@ -22,7 +23,7 @@ try {
     { cwd: root, stdio: "inherit" }
   );
 
-  requireInstalledNativePlatform(root, platform);
+  requireInstalledNativePlatform(root, platform, { builtNative });
   writeFileSync(join(root, "entry.html"), '<link rel="stylesheet" href="./app.css"><link rel="stylesheet" href="windrust"><main class="flex p-4"></main>\n');
   writeFileSync(join(root, "app.css"), '.button { @apply flex p-4; }\n');
   writeFileSync(

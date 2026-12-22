@@ -711,7 +711,8 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
         if validate_css_tokens(reference_text).is_ok() {
             match parse_nodes(&mut reference_transformer, 0, reference_text.len(), ScopeKind::Root)
             {
-                Ok(nodes) => {
+                Ok(mut nodes) => {
+                    place_conditional_keyframe_fallbacks(&mut nodes);
                     // The reference's own rules are never emitted, so any keyframes its
                     // classes depend on would be lost when those classes compose into the
                     // main stylesheet. Capture them here; they are re-emitted below unless
@@ -783,7 +784,7 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
         uses_reverse_custom_properties: false,
         variant_authored_loss: false,
     };
-    let document = match parse_nodes(&mut transformer, 0, content.len(), ScopeKind::Root) {
+    let mut document = match parse_nodes(&mut transformer, 0, content.len(), ScopeKind::Root) {
         Ok(nodes) => nodes,
         Err(error) => {
             transformer.diagnostics.push(stylesheet_diagnostic(
@@ -801,6 +802,7 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
             return StylesheetOutput::new(content, diagnostics);
         }
     };
+    place_conditional_keyframe_fallbacks(&mut document);
     let mut css = serialize_nodes(
         &document,
         mode,
@@ -2347,6 +2349,56 @@ fn authored_keyframes(nodes: &[Node]) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
+// A conditional definition must win when its condition matches, but omitting the
+// fallback altogether would leave users outside that condition without an animation.
+// Place affected global fallbacks before the first block, after leading directives.
+fn place_conditional_keyframe_fallbacks(
+    document: &mut [Node],
+) -> std::collections::BTreeSet<String> {
+    let local_names = authored_keyframes(document);
+    let mut nested_names = std::collections::BTreeSet::new();
+    let mut first_block = None;
+    for (index, node) in document.iter_mut().enumerate() {
+        let Node::Block { prelude, body, .. } = node else { continue };
+        first_block.get_or_insert(index);
+        let name = keyframes_rule_name(prelude);
+        if (name.eq_ignore_ascii_case("media") || name.eq_ignore_ascii_case("supports"))
+            && prelude.starts_with('@')
+        {
+            if let Body::Nodes(children) = body {
+                let mut names = place_conditional_keyframe_fallbacks(children);
+                if names.len() > nested_names.len() {
+                    std::mem::swap(&mut nested_names, &mut names);
+                }
+                nested_names.extend(names);
+            }
+        }
+    }
+    if !nested_names.is_empty() || !local_names.is_empty() {
+        let mut fallbacks = std::collections::BTreeMap::new();
+        for node in document.iter_mut() {
+            let Node::Block { generated, .. } = node else { continue };
+            for rule in generated.extract_if(.., |rule| {
+                rule.at_rule_name() == Some("keyframes")
+                    && rule.prelude().is_some_and(|name| {
+                        local_names.contains(name) || nested_names.contains(name)
+                    })
+            }) {
+                if let Some(name) = rule.prelude().filter(|name| !local_names.contains(*name)) {
+                    fallbacks.entry(name.to_owned()).or_insert(rule);
+                }
+            }
+        }
+        if let Some(Node::Block { generated, .. }) =
+            first_block.and_then(|index| document.get_mut(index))
+        {
+            generated.extend(fallbacks.into_values());
+        }
+    }
+    nested_names.extend(local_names);
+    nested_names
+}
+
 struct CssSerializationContext {
     authored_keyframes: std::collections::BTreeSet<String>,
     mode: CssSerializationMode,
@@ -3282,6 +3334,39 @@ mod tests {
             assert_eq!(output.css().matches("@keyframes spin").count(), 1, "{}", output.css());
             assert!(output.css().contains("opacity"), "{}", output.css());
             assert!(output.css().contains("animation:"), "{}", output.css());
+        }
+    }
+
+    #[test]
+    fn conditional_keyframes_override_global_fallback_without_removing_it() {
+        for source in [
+            "@media (min-width: 40rem) { @keyframes spin { to { opacity: 0; } } } .loader { @apply animate-spin; }",
+            ".loader { @apply animate-spin; } @supports (display: grid) { @media (min-width: 40rem) { @keyframes spin { to { opacity: 0; } } } } .other { @apply animate-spin; }",
+        ] {
+            let output = transform(&format!("@import url(theme.css); {source}"));
+            assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+            let css = output.css();
+            assert!(css.starts_with("@import "), "{css}");
+            let keyframes: Vec<_> = css.match_indices("@keyframes spin").map(|(offset, _)| offset).collect();
+            assert_eq!(keyframes.len(), 2, "{css}");
+            let media = css.find("@media").expect("preserved condition");
+            assert!(keyframes[0] < media && media < keyframes[1], "{css}");
+            assert!(css[keyframes[1]..].contains("opacity:0;"), "{css}");
+        }
+    }
+
+    #[test]
+    fn conditional_apply_keeps_only_the_authored_keyframes_in_the_same_group() {
+        for source in [
+            "@media (min-width: 40rem) { @keyframes spin { to { opacity: 0; } } .loader { @apply animate-spin; } }",
+            "@supports (display: grid) { .loader { @apply animate-spin; } @keyframes spin { to { opacity: 0; } } }",
+        ] {
+            let output = transform(source);
+            assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+            let css = output.css();
+            assert_eq!(css.matches("@keyframes spin").count(), 1, "{css}");
+            assert!(css.contains("opacity:0;"), "{css}");
+            assert!(css.contains("animation:"), "{css}");
         }
     }
 

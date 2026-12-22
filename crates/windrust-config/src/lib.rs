@@ -9,7 +9,8 @@ use serde::Deserialize;
 use windrust_css_ir::{BrowserTarget, CssSerializationMode};
 use windrust_theme::{Theme, ThemeBuilder, ThemeValidationError};
 use windrust_utilities::{
-    ColorKind, Dimension, SpacingEdge, UtilityDefinition, UtilityRegistry, ValueNamespace,
+    ColorKind, Dimension, FilterKind, MaskGradient, MaskKind, MaskStop, SpacingEdge,
+    TransformOperation, UtilityDefinition, UtilityRegistry, ValueNamespace,
 };
 use windrust_variants::{VariantDefinition, VariantRegistry};
 
@@ -188,12 +189,17 @@ impl ConfigFile {
     /// Returns a deterministic configuration fingerprint.
     #[must_use]
     pub fn fingerprint(&self) -> u64 {
-        let mut hash = fnv1a(0xcbf29ce484222325_u64, b"utilitycss-config-fingerprint-v2");
+        let mut hash = fnv1a(0xcbf29ce484222325_u64, b"utilitycss-config-fingerprint-v3");
         hash = fnv1a(hash, &self.theme.fingerprint().to_le_bytes());
         hash = fnv1a(hash, &self.theme_overlay.fingerprint().to_le_bytes());
         for (name, definition) in self.utilities.definitions() {
             hash = fnv1a_text(hash, name);
             hash = fnv1a(hash, &definition.fingerprint().to_le_bytes());
+        }
+        hash = fnv1a(hash, &(self.utilities.order_aliases().len() as u64).to_le_bytes());
+        for (alias, target) in self.utilities.order_aliases() {
+            hash = fnv1a_text(hash, alias);
+            hash = fnv1a_text(hash, target);
         }
         for (name, definition) in self.variants.definitions() {
             hash = fnv1a_text(hash, name);
@@ -219,7 +225,13 @@ impl ConfigFile {
             message: error.to_string(),
         })?;
         self.variants.validate().map_err(|error| ConfigError::InvalidPlugin {
-            name: "variants".to_owned(),
+            name: match &error {
+                windrust_variants::VariantRegistryError::InvalidName(name)
+                | windrust_variants::VariantRegistryError::DuplicateName(name)
+                | windrust_variants::VariantRegistryError::InvalidDefinition { name, .. } => {
+                    name.clone()
+                }
+            },
             message: error.to_string(),
         })?;
         Ok(())
@@ -399,7 +411,8 @@ pub fn parse_json(input: &str) -> Result<ConfigFile, ConfigError> {
     }
     let mut variants = VariantRegistry::default();
     for (name, definition) in raw.variants {
-        variants.register(name.clone(), variant_definition(&name, definition)?);
+        let definition = variant_definition(definition);
+        variants.register(name, definition);
     }
     let config = ConfigFile {
         preset,
@@ -477,7 +490,9 @@ pub fn parse_css(input: &str) -> Result<ConfigFile, ConfigError> {
                 .map_or(body.len(), |(offset, _)| offset);
             let at_name = body.get(..name_end).unwrap_or_default();
             let prelude = body.get(name_end..).unwrap_or_default().trim();
-            if at_name.is_empty() || prelude.is_empty() {
+            if at_name.is_empty()
+                || (prelude.is_empty() && !at_name.eq_ignore_ascii_case("starting-style"))
+            {
                 return Err(ConfigError::InvalidCss(format!(
                     "@variant `{name}` has an invalid at-rule"
                 )));
@@ -521,7 +536,10 @@ fn check_config_entries(entries: usize) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn read_config_file(path: &Path) -> Result<String, ConfigError> {
+/// Reads a regular UTF-8 configuration file with the same size limit as [`load`].
+///
+/// Returns its contents without parsing, for callers that need to compare snapshots.
+pub fn read_config_file(path: &Path) -> Result<String, ConfigError> {
     let io_error = |error: std::io::Error| ConfigError::Io {
         path: path.display().to_string(),
         message: error.to_string(),
@@ -1014,6 +1032,40 @@ struct RawConfig {
     variants: BTreeMap<String, RawVariantDefinition>,
 }
 
+// CSS shorthand/longhand precedence depends on the authored declaration order. Deserialize
+// directly from the JSON map stream rather than sorting by property as a BTreeMap would.
+fn ordered_declarations<'de, D>(deserializer: D) -> Result<Vec<(String, String)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Declarations;
+    impl<'de> serde::de::Visitor<'de> for Declarations {
+        type Value = Vec<(String, String)>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an object mapping CSS properties to declaration values")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut entries = Vec::new();
+            let mut names = std::collections::BTreeSet::new();
+            while let Some((property, value)) = map.next_entry::<String, String>()? {
+                if !names.insert(property.clone()) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate CSS declaration `{property}`"
+                    )));
+                }
+                entries.push((property, value));
+            }
+            Ok(entries)
+        }
+    }
+    deserializer.deserialize_map(Declarations)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 enum RawUtilityDefinition {
@@ -1023,7 +1075,38 @@ enum RawUtilityDefinition {
         order: u16,
     },
     Composite {
-        declarations: BTreeMap<String, String>,
+        #[serde(deserialize_with = "ordered_declarations")]
+        declarations: Vec<(String, String)>,
+        order: u16,
+    },
+    Flex {
+        order: u16,
+    },
+    LineClamp {
+        order: u16,
+    },
+    Filter {
+        kind: String,
+        #[serde(default)]
+        backdrop: bool,
+        order: u16,
+    },
+    DropShadow {
+        order: u16,
+    },
+    Transform {
+        operation: String,
+        order: u16,
+    },
+    Ring {
+        #[serde(default)]
+        offset: bool,
+        #[serde(default)]
+        inset: bool,
+        order: u16,
+    },
+    Reverse {
+        variable: String,
         order: u16,
     },
     Spacing {
@@ -1055,6 +1138,44 @@ enum RawUtilityDefinition {
     GridColumns {
         order: u16,
     },
+    BorderWidth {
+        edge: String,
+        order: u16,
+    },
+    RadiusEdge {
+        edge: String,
+        order: u16,
+    },
+    Space {
+        edge: String,
+        order: u16,
+    },
+    Divide {
+        edge: String,
+        order: u16,
+    },
+    DivideStyleColor {
+        order: u16,
+    },
+    SizeBoth {
+        order: u16,
+    },
+    GridSpan {
+        row: bool,
+        order: u16,
+    },
+    GridLine {
+        row: bool,
+        start: bool,
+        order: u16,
+    },
+    Mask {
+        kind: RawMaskKind,
+        order: u16,
+    },
+    ObjectPosition {
+        order: u16,
+    },
     Functional {
         property: String,
         namespace: String,
@@ -1063,12 +1184,89 @@ enum RawUtilityDefinition {
         order: u16,
     },
     Match {
-        declarations: BTreeMap<String, String>,
+        #[serde(deserialize_with = "ordered_declarations")]
+        declarations: Vec<(String, String)>,
         namespace: String,
         required: bool,
         negative: bool,
         order: u16,
     },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+enum RawMaskKind {
+    LinearPosition {},
+    RadialSize {},
+    RadialPosition {},
+    ConicPosition {},
+    GradientStop { gradient: RawMaskGradient, stop: RawMaskStop },
+    EdgeStop { edge: RawMaskEdge, stop: RawMaskStop },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum RawMaskGradient {
+    Linear,
+    Radial,
+    Conic,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum RawMaskStop {
+    From,
+    To,
+}
+
+impl From<RawMaskStop> for MaskStop {
+    fn from(stop: RawMaskStop) -> Self {
+        match stop {
+            RawMaskStop::From => Self::From,
+            RawMaskStop::To => Self::To,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum RawMaskEdge {
+    X,
+    Y,
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+impl From<RawMaskKind> for MaskKind {
+    fn from(kind: RawMaskKind) -> Self {
+        match kind {
+            RawMaskKind::LinearPosition {} => Self::LinearPosition,
+            RawMaskKind::RadialSize {} => Self::RadialSize,
+            RawMaskKind::RadialPosition {} => Self::RadialPosition,
+            RawMaskKind::ConicPosition {} => Self::ConicPosition,
+            RawMaskKind::GradientStop { gradient, stop } => Self::GradientStop {
+                gradient: match gradient {
+                    RawMaskGradient::Linear => MaskGradient::Linear,
+                    RawMaskGradient::Radial => MaskGradient::Radial,
+                    RawMaskGradient::Conic => MaskGradient::Conic,
+                },
+                stop: stop.into(),
+            },
+            RawMaskKind::EdgeStop { edge, stop } => Self::EdgeStop {
+                edges: match edge {
+                    RawMaskEdge::X => &["right", "left"],
+                    RawMaskEdge::Y => &["top", "bottom"],
+                    RawMaskEdge::Top => &["top"],
+                    RawMaskEdge::Right => &["right"],
+                    RawMaskEdge::Bottom => &["bottom"],
+                    RawMaskEdge::Left => &["left"],
+                },
+                stop: stop.into(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1094,7 +1292,31 @@ fn utility_definition(
             Ok(UtilityDefinition::static_declaration(property, value, order))
         }
         RawUtilityDefinition::Composite { declarations, order } => {
-            Ok(UtilityDefinition::composite(declarations.into_iter().collect(), order))
+            Ok(UtilityDefinition::composite(declarations, order))
+        }
+        RawUtilityDefinition::Flex { order } => Ok(UtilityDefinition::flex(order)),
+        RawUtilityDefinition::LineClamp { order } => Ok(UtilityDefinition::line_clamp(order)),
+        RawUtilityDefinition::Filter { kind, backdrop, order } => Ok(UtilityDefinition::filter(
+            parse_filter_kind(&kind).ok_or_else(|| invalid("unknown filter kind"))?,
+            backdrop,
+            order,
+        )),
+        RawUtilityDefinition::DropShadow { order } => Ok(UtilityDefinition::drop_shadow(order)),
+        RawUtilityDefinition::Transform { operation, order } => Ok(UtilityDefinition::transform(
+            parse_transform_operation(&operation)
+                .ok_or_else(|| invalid("unknown transform operation"))?,
+            order,
+        )),
+        RawUtilityDefinition::Ring { offset, inset, order } => match (offset, inset) {
+            (true, true) => Err(invalid("ring cannot be both inset and offset")),
+            (_, true) => Ok(UtilityDefinition::inset_ring(order)),
+            (_, false) => Ok(UtilityDefinition::ring(offset, order)),
+        },
+        RawUtilityDefinition::Reverse { variable, order } => {
+            if variable.strip_prefix("--").is_none_or(str::is_empty) {
+                return Err(invalid("reverse variable must be a CSS custom property"));
+            }
+            Ok(UtilityDefinition::reverse(variable, order))
         }
         RawUtilityDefinition::Spacing { margin, edge, order } => Ok(UtilityDefinition::Spacing {
             margin,
@@ -1102,7 +1324,9 @@ fn utility_definition(
             order,
         }),
         RawUtilityDefinition::Gap { edge, order } => Ok(UtilityDefinition::Gap {
-            edge: parse_edge(&edge).ok_or_else(|| invalid("unknown gap edge"))?,
+            edge: parse_edge(&edge)
+                .filter(|edge| !matches!(edge, SpacingEdge::Start | SpacingEdge::End))
+                .ok_or_else(|| invalid("unknown gap edge"))?,
             order,
         }),
         RawUtilityDefinition::Size { dimension, order } => Ok(UtilityDefinition::Size {
@@ -1119,6 +1343,38 @@ fn utility_definition(
             Ok(UtilityDefinition::JustifyContent { order })
         }
         RawUtilityDefinition::GridColumns { order } => Ok(UtilityDefinition::GridColumns { order }),
+        RawUtilityDefinition::BorderWidth { edge, order } => Ok(UtilityDefinition::BorderWidth {
+            edge: parse_edge(&edge).ok_or_else(|| invalid("unknown border-width edge"))?,
+            order,
+        }),
+        RawUtilityDefinition::RadiusEdge { edge, order } => Ok(UtilityDefinition::RadiusEdge {
+            edge: parse_edge(&edge).ok_or_else(|| invalid("unknown radius edge"))?,
+            order,
+        }),
+        RawUtilityDefinition::Space { edge, order } => Ok(UtilityDefinition::Space {
+            edge: parse_sibling_axis(&edge).ok_or_else(|| invalid("space edge must be x or y"))?,
+            order,
+        }),
+        RawUtilityDefinition::Divide { edge, order } => Ok(UtilityDefinition::Divide {
+            edge: parse_sibling_axis(&edge).ok_or_else(|| invalid("divide edge must be x or y"))?,
+            order,
+        }),
+        RawUtilityDefinition::DivideStyleColor { order } => {
+            Ok(UtilityDefinition::DivideStyleColor { order })
+        }
+        RawUtilityDefinition::SizeBoth { order } => Ok(UtilityDefinition::SizeBoth { order }),
+        RawUtilityDefinition::GridSpan { row, order } => {
+            Ok(UtilityDefinition::GridSpan { row, order })
+        }
+        RawUtilityDefinition::GridLine { row, start, order } => {
+            Ok(UtilityDefinition::GridLine { row, start, order })
+        }
+        RawUtilityDefinition::Mask { kind, order } => {
+            Ok(UtilityDefinition::mask(kind.into(), order))
+        }
+        RawUtilityDefinition::ObjectPosition { order } => {
+            Ok(UtilityDefinition::object_position(order))
+        }
         RawUtilityDefinition::Functional { property, namespace, required, negative, order } => {
             let namespace =
                 parse_namespace(&namespace).ok_or_else(|| invalid("unknown value namespace"))?;
@@ -1127,55 +1383,25 @@ fn utility_definition(
         RawUtilityDefinition::Match { declarations, namespace, required, negative, order } => {
             let namespace =
                 parse_namespace(&namespace).ok_or_else(|| invalid("unknown value namespace"))?;
-            Ok(UtilityDefinition::match_utility(
-                declarations.into_iter().collect(),
-                namespace,
-                required,
-                negative,
-                order,
-            ))
+            Ok(UtilityDefinition::match_utility(declarations, namespace, required, negative, order))
         }
     }
 }
 
-fn variant_definition(
-    name: &str,
-    definition: RawVariantDefinition,
-) -> Result<VariantDefinition, ConfigError> {
-    let invalid = |message: &str| ConfigError::InvalidPlugin {
-        name: name.to_owned(),
-        message: message.to_owned(),
-    };
+fn variant_definition(definition: RawVariantDefinition) -> VariantDefinition {
     match definition {
-        RawVariantDefinition::Pseudo { suffix, order } => {
-            if !suffix.starts_with(':') {
-                return Err(invalid("pseudo suffix must start with `:`"));
-            }
-            Ok(VariantDefinition::pseudo(suffix, order))
-        }
+        RawVariantDefinition::Pseudo { suffix, order } => VariantDefinition::pseudo(suffix, order),
         RawVariantDefinition::Media { name, prelude, order } => {
-            if name.is_empty() || prelude.is_empty() {
-                return Err(invalid("media name and prelude must not be empty"));
-            }
-            Ok(VariantDefinition::media(name, prelude, order))
+            VariantDefinition::media(name, prelude, order)
         }
         RawVariantDefinition::Ancestor { prefix, order } => {
-            if prefix.is_empty() {
-                return Err(invalid("ancestor prefix must not be empty"));
-            }
-            Ok(VariantDefinition::ancestor(prefix, order))
+            VariantDefinition::ancestor(prefix, order)
         }
         RawVariantDefinition::Selector { pattern, order } => {
-            if pattern.is_empty() {
-                return Err(invalid("selector pattern must not be empty"));
-            }
-            Ok(VariantDefinition::selector(pattern, order))
+            VariantDefinition::selector(pattern, order)
         }
         RawVariantDefinition::AtRule { name, prelude, order } => {
-            if name.is_empty() || prelude.is_empty() {
-                return Err(invalid("at-rule name and prelude must not be empty"));
-            }
-            Ok(VariantDefinition::at_rule(name, prelude, order))
+            VariantDefinition::at_rule(name, prelude, order)
         }
     }
 }
@@ -1189,6 +1415,48 @@ fn parse_edge(value: &str) -> Option<SpacingEdge> {
         "right" => SpacingEdge::Right,
         "bottom" => SpacingEdge::Bottom,
         "left" => SpacingEdge::Left,
+        "start" | "inline-start" | "s" => SpacingEdge::Start,
+        "end" | "inline-end" | "e" => SpacingEdge::End,
+        _ => return None,
+    })
+}
+
+fn parse_sibling_axis(value: &str) -> Option<SpacingEdge> {
+    parse_edge(value).filter(|edge| matches!(edge, SpacingEdge::X | SpacingEdge::Y))
+}
+
+fn parse_filter_kind(value: &str) -> Option<FilterKind> {
+    Some(match value {
+        "blur" => FilterKind::Blur,
+        "brightness" => FilterKind::Brightness,
+        "contrast" => FilterKind::Contrast,
+        "grayscale" => FilterKind::Grayscale,
+        "hue-rotate" => FilterKind::HueRotate,
+        "invert" => FilterKind::Invert,
+        "opacity" => FilterKind::Opacity,
+        "saturate" => FilterKind::Saturate,
+        "sepia" => FilterKind::Sepia,
+        _ => return None,
+    })
+}
+
+fn parse_transform_operation(value: &str) -> Option<TransformOperation> {
+    Some(match value {
+        "translate" => TransformOperation::Translate,
+        "translate-x" => TransformOperation::TranslateX,
+        "translate-y" => TransformOperation::TranslateY,
+        "translate-z" => TransformOperation::TranslateZ,
+        "rotate" => TransformOperation::Rotate,
+        "rotate-x" => TransformOperation::RotateX,
+        "rotate-y" => TransformOperation::RotateY,
+        "rotate-z" => TransformOperation::RotateZ,
+        "scale" => TransformOperation::Scale,
+        "scale-x" => TransformOperation::ScaleX,
+        "scale-y" => TransformOperation::ScaleY,
+        "scale-z" => TransformOperation::ScaleZ,
+        "skew" => TransformOperation::Skew,
+        "skew-x" => TransformOperation::SkewX,
+        "skew-y" => TransformOperation::SkewY,
         _ => return None,
     })
 }
@@ -1307,6 +1575,216 @@ mod tests {
     use windrust_css_ir::{BrowserTarget, CssSerializationMode};
 
     use super::{parse_json, CompatibilityPreset, ConfigError};
+
+    #[test]
+    fn json_utility_kinds_match_their_rust_definitions() {
+        use windrust_utilities::{
+            FilterKind, MaskGradient, MaskKind, MaskStop, SpacingEdge, TransformOperation,
+            UtilityDefinition,
+        };
+        let examples = [
+            (r#""type":"flex""#, UtilityDefinition::flex(4)),
+            (r#""type":"lineClamp""#, UtilityDefinition::line_clamp(4)),
+            (
+                r#""type":"filter","kind":"hue-rotate","backdrop":true"#,
+                UtilityDefinition::filter(FilterKind::HueRotate, true, 4),
+            ),
+            (
+                r#""type":"filter","kind":"blur""#,
+                UtilityDefinition::filter(FilterKind::Blur, false, 4),
+            ),
+            (r#""type":"dropShadow""#, UtilityDefinition::drop_shadow(4)),
+            (
+                r#""type":"transform","operation":"scale-z""#,
+                UtilityDefinition::transform(TransformOperation::ScaleZ, 4),
+            ),
+            (r#""type":"ring""#, UtilityDefinition::ring(false, 4)),
+            (r#""type":"ring","offset":true"#, UtilityDefinition::ring(true, 4)),
+            (r#""type":"ring","inset":true"#, UtilityDefinition::inset_ring(4)),
+            (
+                r#""type":"reverse","variable":"--custom-reverse""#,
+                UtilityDefinition::reverse("--custom-reverse", 4),
+            ),
+            (
+                r#""type":"borderWidth","edge":"start""#,
+                UtilityDefinition::BorderWidth { edge: SpacingEdge::Start, order: 4 },
+            ),
+            (
+                r#""type":"radiusEdge","edge":"right""#,
+                UtilityDefinition::RadiusEdge { edge: SpacingEdge::Right, order: 4 },
+            ),
+            (
+                r#""type":"space","edge":"x""#,
+                UtilityDefinition::Space { edge: SpacingEdge::X, order: 4 },
+            ),
+            (
+                r#""type":"divide","edge":"y""#,
+                UtilityDefinition::Divide { edge: SpacingEdge::Y, order: 4 },
+            ),
+            (r#""type":"divideStyleColor""#, UtilityDefinition::DivideStyleColor { order: 4 }),
+            (r#""type":"sizeBoth""#, UtilityDefinition::SizeBoth { order: 4 }),
+            (
+                r#""type":"gridSpan","row":true"#,
+                UtilityDefinition::GridSpan { row: true, order: 4 },
+            ),
+            (
+                r#""type":"gridLine","row":false,"start":true"#,
+                UtilityDefinition::GridLine { row: false, start: true, order: 4 },
+            ),
+            (
+                r#""type":"mask","kind":{"type":"linearPosition"}"#,
+                UtilityDefinition::mask(MaskKind::LinearPosition, 4),
+            ),
+            (
+                r#""type":"mask","kind":{"type":"radialSize"}"#,
+                UtilityDefinition::mask(MaskKind::RadialSize, 4),
+            ),
+            (
+                r#""type":"mask","kind":{"type":"radialPosition"}"#,
+                UtilityDefinition::mask(MaskKind::RadialPosition, 4),
+            ),
+            (
+                r#""type":"mask","kind":{"type":"conicPosition"}"#,
+                UtilityDefinition::mask(MaskKind::ConicPosition, 4),
+            ),
+            (
+                r#""type":"mask","kind":{"type":"gradientStop","gradient":"radial","stop":"to"}"#,
+                UtilityDefinition::mask(
+                    MaskKind::GradientStop { gradient: MaskGradient::Radial, stop: MaskStop::To },
+                    4,
+                ),
+            ),
+            (
+                r#""type":"mask","kind":{"type":"edgeStop","edge":"x","stop":"from"}"#,
+                UtilityDefinition::mask(
+                    MaskKind::EdgeStop { edges: &["right", "left"], stop: MaskStop::From },
+                    4,
+                ),
+            ),
+            (r#""type":"objectPosition""#, UtilityDefinition::object_position(4)),
+        ];
+        for (shape, expected) in examples {
+            let config =
+                parse_json(&format!(r#"{{"utilities":{{"example":{{{shape},"order":4}}}}}}"#))
+                    .unwrap_or_else(|error| panic!("{shape}: {error}"));
+            let definition = config.utilities().get("example").unwrap();
+            assert_eq!(definition, &expected, "{shape}");
+            assert_eq!(definition.fingerprint(), expected.fingerprint(), "{shape}");
+        }
+    }
+
+    #[test]
+    fn json_utility_kinds_reject_unsupported_parameters() {
+        for shape in [
+            r#""type":"filter","kind":"unknown""#,
+            r#""type":"transform","operation":"unknown""#,
+            r#""type":"ring","offset":true,"inset":true"#,
+            r#""type":"reverse","variable":"display""#,
+            r#""type":"space","edge":"start""#,
+            r#""type":"divide","edge":"all""#,
+            r#""type":"mask","kind":{"type":"edgeStop","edge":"all","stop":"to"}"#,
+            r#""type":"mask","kind":{"type":"linearPosition","unexpected":true}"#,
+            r#""type":"flex","unexpected":true"#,
+        ] {
+            assert!(
+                parse_json(&format!(r#"{{"utilities":{{"bad":{{{shape},"order":4}}}}}}"#)).is_err(),
+                "{shape}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_declarations_preserve_authored_shorthand_and_longhand_order() {
+        use windrust_utilities::UtilityDefinition;
+        let config = parse_json(r#"{"utilities":{
+            "space-left":{"type":"composite","declarations":{"margin-left":"1rem","margin":"0"},"order":4},
+            "space-match":{"type":"match","declarations":{"margin-left":"{{value}}","margin":"0"},
+                "namespace":"length","required":true,"negative":false,"order":5}
+        }}"#).unwrap();
+        for name in ["space-left", "space-match"] {
+            let utility = config.utilities().get(name).unwrap();
+            let declarations = match utility {
+                UtilityDefinition::Composite { declarations, .. }
+                | UtilityDefinition::Match { declarations, .. } => declarations,
+                _ => unreachable!("unexpected utility definition"),
+            };
+            assert_eq!(declarations[0].0, "margin-left");
+            assert_eq!(declarations[1].0, "margin");
+        }
+        assert!(parse_json(
+            r#"{"utilities":{"dup":{"type":"composite","declarations":{
+            "margin":"1px","margin":"2px"
+        },"order":4}}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn json_plugins_support_logical_spacing_edges() {
+        let config = parse_json(
+            r#"{"utilities":{
+            "sidebar-pad":{"type":"spacing","margin":false,"edge":"start","order":4},
+            "toolbar-margin":{"type":"spacing","margin":true,"edge":"inline-end","order":5}
+        }}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.utilities().descriptor("sidebar-pad").unwrap().emitted_properties[0].as_str(),
+            "padding-inline-start"
+        );
+        assert_eq!(
+            config.utilities().descriptor("toolbar-margin").unwrap().emitted_properties[0].as_str(),
+            "margin-inline-end"
+        );
+        assert!(
+            parse_json(r#"{"utilities":{"bad":{"type":"gap","edge":"start","order":4}}}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn json_and_native_variant_boundaries_agree() {
+        for variant in [
+            r#""type":"pseudo","suffix":":""#,
+            r#""type":"ancestor","prefix":" ""#,
+            r#""type":"selector","pattern":" ""#,
+            r#""type":"media","name":"media","prelude":" ""#,
+            r#""type":"atRule","name":"supports","prelude":"""#,
+        ] {
+            assert!(
+                parse_json(&format!(r#"{{"variants":{{"bad":{{{variant},"order":4}}}}}}"#))
+                    .is_err(),
+                "{variant}"
+            );
+        }
+        assert!(parse_json(r#"{"variants":{"startup":{"type":"atRule","name":"starting-style","prelude":"","order":4}}}"#).is_ok());
+    }
+
+    #[test]
+    fn css_variant_wrappers_allow_only_starting_style_without_a_prelude() {
+        let config = super::parse_css("@variant startup (@starting-style);").unwrap();
+        assert_eq!(
+            config.variants().get("startup"),
+            Some(&windrust_variants::VariantDefinition::at_rule("starting-style", "", 400))
+        );
+        assert!(super::parse_css("@variant invalid (@supports);").is_err());
+        assert!(super::parse_css("@variant invalid (@starting-style example);").is_err());
+        assert!(super::parse_css("@variant valid (@supports (display: grid));").is_ok());
+    }
+
+    #[test]
+    fn config_fingerprint_hashes_order_aliases_deterministically() {
+        let base = super::ConfigFile::default();
+        let mut first = base.clone();
+        first.utilities.register_order_alias("p-4", "m-4");
+        first.utilities.register_order_alias("p-2", "m-2");
+        let mut reordered = base.clone();
+        reordered.utilities.register_order_alias("p-2", "m-2");
+        reordered.utilities.register_order_alias("p-4", "m-4");
+        assert_ne!(base.fingerprint(), first.fingerprint());
+        assert_eq!(first.fingerprint(), reordered.fingerprint());
+        reordered.utilities.register_order_alias("p-4", "m-5");
+        assert_ne!(first.fingerprint(), reordered.fingerprint());
+    }
 
     #[test]
     fn string_parsers_enforce_file_size_limit() {

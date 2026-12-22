@@ -118,6 +118,9 @@ Omit `candidates` to use the generic scanner. When your host already performed
 registers no candidates. Each `raw` string MUST equal the UTF-8 byte slice from
 `start` inclusive to `end` exclusive. Optional `extractionMode` records how the
 host found it and accepts `text`, `static`, `ast` or `hybrid`.
+An HTML attribute extractor can additionally supply `"htmlAttribute": true`. The compiler
+first checks the original slice, then decodes HTML character references itself. Omit the
+flag for text, JavaScript, or existing clients; never pass the decoded string as `raw`.
 
 ```json
 {

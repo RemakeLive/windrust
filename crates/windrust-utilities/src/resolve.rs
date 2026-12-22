@@ -18,8 +18,8 @@ use super::values::{
     box_shadow_color_value, calc_multiplicable, color_modifier, color_value,
     custom_property_reference, declaration_with_dependencies, directional_radius_value,
     divide_color_is_width, drop_shadow_function_value, ensure_no_modifier, escape_class_selector,
-    filter_composition, filter_function_value, finite_number, gap_declarations,
-    gradient_context_declarations, gradient_image_value, gradient_stop_position,
+    filter_composition, filter_function_value, finite_number, functional_bare_default,
+    gap_declarations, gradient_context_declarations, gradient_image_value, gradient_stop_position,
     grid_columns_value, has_explicit_object_position_value, inset_shadow_layers,
     is_background_image_value, is_blend_mode, is_css_function_value, is_css_wide_keyword,
     is_none_shadow, is_reverting_keyword, legacy_logical_radius_key, mask_value_pairs,
@@ -1782,12 +1782,8 @@ pub fn resolve(
                 value
             } else if namespace_has_theme_defaults(namespace) {
                 ValueAst::Named("DEFAULT")
-            } else if family == "mask-repeat" {
-                ValueAst::Named("repeat")
-            } else if family == "text-wrap" {
-                ValueAst::Named("wrap")
-            } else if matches!(family, "grow" | "shrink") {
-                ValueAst::Named("1")
+            } else if let Some(default) = functional_bare_default(family) {
+                ValueAst::Named(default)
             } else if family == "content" {
                 return Err(UtilityError::new(UtilityErrorKind::UnknownUtility, family, None));
             } else {

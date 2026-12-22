@@ -3,7 +3,7 @@ import type {
   SourceDirective, StylesheetResult, ValidationResult
 } from "./index.js";
 
-const CANDIDATE_KEYS = new Set(["raw", "start", "end", "extractionMode"]);
+const CANDIDATE_KEYS = new Set(["raw", "start", "end", "extractionMode", "htmlAttribute"]);
 const EXTRACTION_MODES = new Set(["text", "static", "ast", "hybrid"]);
 const BROWSER_TARGETS = ["modern", "evergreen", "safari-15", "safari15", "legacy"];
 
@@ -61,6 +61,7 @@ export function validateCandidateInputs(
     if (!Object.hasOwn(candidate, "raw") || !Object.hasOwn(candidate, "start") || !Object.hasOwn(candidate, "end")
       || typeof candidate.raw !== "string" || !u32(candidate.start) || !u32(candidate.end)
       || candidate.start > candidate.end || candidate.end > byteLength
+      || (candidate.htmlAttribute !== undefined && typeof candidate.htmlAttribute !== "boolean")
       || (candidate.extractionMode !== undefined
         && (typeof candidate.extractionMode !== "string" || !EXTRACTION_MODES.has(candidate.extractionMode)))) {
       throw new TypeError("invalid candidate input");
@@ -103,10 +104,10 @@ function isRegExp(value: unknown): boolean {
 }
 
 function validModuleSource(value: unknown): boolean {
-  return typeof value === "string"
+  return (typeof value === "string" && value.trim().length > 0)
     || (typeof URL !== "undefined" && value instanceof URL)
     || (typeof ArrayBuffer !== "undefined"
-      && (isArrayBuffer(value) || ArrayBuffer.isView(value)))
+      && ((isArrayBuffer(value) || ArrayBuffer.isView(value)) && value.byteLength > 0))
     || isWasmModule(value)
     || (typeof Request !== "undefined" && value instanceof Request)
     || (typeof Response !== "undefined" && value instanceof Response);
@@ -120,7 +121,7 @@ export function validateCompilerOptions(
   const common = ["pretty", "config", "browserTarget"];
   const extra = adapter === "wasm" ? ["moduleSource"] : ["native"];
   if (adapter === "vite") extra.push("virtualModuleId", "include");
-  if (adapter === "bun") extra.push("specifier", "debug");
+  if (adapter === "bun") extra.push("specifier", "serveEntrypoints", "debug");
   const unexpected = Object.keys(options).find(key => !common.includes(key) && !extra.includes(key));
   if (unexpected !== undefined) {
     const label = adapter === "wasm" ? "WASM" : adapter;
@@ -150,12 +151,21 @@ export function validateCompilerOptions(
   if (options.include !== undefined && !arrayOf(options.include, isRegExp)) {
     throw new TypeError("Vite include must be an array of regular expressions");
   }
-  if (options.specifier !== undefined && typeof options.specifier !== "string") {
-    throw new TypeError("Bun specifier must be a string");
+  if (options.specifier !== undefined && !nonBlank(options.specifier)) {
+    throw new TypeError("Bun specifier must be a non-empty string");
+  }
+  if (options.serveEntrypoints !== undefined
+    && (!Array.isArray(options.serveEntrypoints) || options.serveEntrypoints.length === 0
+      || !arrayOf(options.serveEntrypoints, nonBlank))) {
+    throw new TypeError("Bun serveEntrypoints must be a non-empty array of paths");
   }
   if (options.debug !== undefined && typeof options.debug !== "boolean") {
     throw new TypeError("Bun debug must be a boolean");
   }
+}
+
+function nonBlank(value: unknown): value is string {
+  return typeof value === "string" && value.trim() !== "";
 }
 
 function requiredNumber(value: unknown): number {

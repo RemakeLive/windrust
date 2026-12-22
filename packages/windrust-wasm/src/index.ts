@@ -71,6 +71,8 @@ export interface CandidateInput {
   readonly start: number;
   readonly end: number;
   readonly extractionMode?: "text" | "static" | "ast" | "hybrid";
+  /** Whether to decode HTML character references in the exact source slice. */
+  readonly htmlAttribute?: boolean;
 }
 
 /** A normalized stylesheet transformation result from WASM. */
@@ -189,7 +191,11 @@ export interface WasmCompilerOptions {
   readonly pretty?: boolean | null;
   readonly config?: string | null;
   readonly browserTarget?: BrowserTarget | null;
-  /** Bundled bytes, module, or URL. Later calls must use the same source. */
+  /**
+   * Module source; later calls must use the same source. Byte views are
+   * compared by content; Request, Response and WebAssembly.Module use object
+   * identity because their headers, streams or binary contents can differ.
+   */
   readonly moduleSource?: BufferSource | WebAssembly.Module | Request | Response | URL | string;
 }
 

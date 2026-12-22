@@ -120,11 +120,6 @@ function runWasmGate() {
     skip("WASM runtime smoke", "wasm32-unknown-unknown target is not installed");
     return;
   }
-  if (!run("WASM Rust build", "cargo", ["build", "--locked", "-p", "windrust-wasm", "--release", "--target", "wasm32-unknown-unknown"], {
-    env: { ...process.env, CARGO_PROFILE_RELEASE_PANIC: "abort" }
-  })) {
-    return;
-  }
   const wasmBindgen = spawnSync("wasm-bindgen", ["--version"], { cwd: repositoryRoot, encoding: "utf8" });
   if (wasmBindgen.error !== undefined || wasmBindgen.status !== 0) {
     skip("WASM binding generation and runtime", "wasm-bindgen CLI is not installed");
@@ -144,6 +139,11 @@ function runWasmGate() {
   const expected = `wasm-bindgen ${pin}`;
   if (actual !== expected) {
     fail("WASM binding tool version", `wasm-bindgen --version reported ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`);
+    return;
+  }
+  if (!run("WASM Rust build", "cargo", ["build", "--locked", "-p", "windrust-wasm", "--release", "--target", "wasm32-unknown-unknown"], {
+    env: { ...process.env, CARGO_PROFILE_RELEASE_PANIC: "abort" }
+  })) {
     return;
   }
   if (!runReleaseNpm("WASM binding generation", ["run", "build:bindings", "--workspace=@windrust/wasm"])) {
@@ -205,7 +205,7 @@ runJsTask("JavaScript tests", "test", {
   when: () => commandAvailable("bun", ["--version"]),
   skipReason: "Bun is required for the workspace test suite"
 });
-runReleaseNpm("JavaScript dependency audit", ["audit", "--audit-level=high"]);
+runReleaseNpm("JavaScript dependency audit", ["audit", "--audit-level=moderate"]);
 runReleaseNpm("JavaScript package-content validation", ["run", "validate:packages", "--", "--without-wasm", "--without-native-platforms"]);
 
 const currentPlatform = currentPlatformLabel();

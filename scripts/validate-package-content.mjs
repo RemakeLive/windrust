@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -79,6 +79,7 @@ export function validateNativeBinary(root, metadata, platform, files) {
 export function validateNativePrepack(root, platforms, hasBundledBinary) {
   if (platforms.some(({ name }) => root.optionalDependencies?.[name] !== undefined)) {
     validateNativeLinks(root, platforms);
+    if (hasBundledBinary) throw new Error(`${root.name} release root must not contain native binaries`);
     return;
   }
   if (!hasBundledBinary) {
@@ -86,17 +87,37 @@ export function validateNativePrepack(root, platforms, hasBundledBinary) {
   }
 }
 
+export function stripReleaseRootBinaries(directory, root, platforms) {
+  validateNativeLinks(root, platforms.map(({ metadata }) => metadata));
+  for (const { platform, metadata } of platforms) {
+    const binary = expectedNativeBinary(root, platform);
+    const stat = statSync(join(directory, "npm", platform, binary), { throwIfNoEntry: false });
+    validateNativeBinary(root, metadata, platform, stat?.isFile() ? [{ path: binary, size: stat.size }] : []);
+  }
+  for (const { name } of readdirSync(directory, { withFileTypes: true })) {
+    if (name.endsWith(".node")) rmSync(join(directory, name));
+  }
+}
+
 function validatePackages(args) {
   const root = manifest(nativeRoot);
   const platforms = packages.filter(({ platform }) => platform);
   const platformManifests = platforms.map(({ cwd }) => manifest(cwd));
+  if (args.includes("--strip-native-root")) {
+    stripReleaseRootBinaries(join(repositoryRoot, nativeRoot), root,
+      platforms.map(({ platform }, index) => ({ platform, metadata: platformManifests[index] })));
+    return;
+  }
   if (args.includes("--native-prepack")) {
     const hasBundledBinary = nativePlatforms.some((platform) => {
       const path = join(repositoryRoot, nativeRoot, expectedNativeBinary(root, platform));
       const stat = statSync(path, { throwIfNoEntry: false });
       return stat?.isFile() && stat.size > 0;
     });
-    validateNativePrepack(root, platformManifests, hasBundledBinary);
+    const isAssembled = platformManifests.some(({ name }) => root.optionalDependencies?.[name] !== undefined);
+    const hasAnyRootBinary = isAssembled && readdirSync(join(repositoryRoot, nativeRoot))
+      .some((name) => name.endsWith(".node"));
+    validateNativePrepack(root, platformManifests, hasBundledBinary || hasAnyRootBinary);
     return;
   }
 
@@ -131,6 +152,9 @@ function validatePackages(args) {
     requirePackedFile(name, files, "package.json");
     for (const path of required ?? []) {
       requirePackedFile(name, files, path);
+    }
+    if (!withoutNativePlatforms && name === nativeName && files.some(({ path }) => path.endsWith(".node"))) {
+      throw new Error(`${name} release root must not contain native binaries`);
     }
     if (platform) {
       validateNativeBinary(root, metadata, platform, files);
