@@ -130,22 +130,34 @@ export default windrust({
 
 If script-only changes must be visible on the next browser refresh, the dev server
 can serve a file produced by [WindRust CLI watch](./CLI.md#watch) instead of
-linking the virtual utility stylesheet. For this example, put `index.html` and the
-browser code in `src/`, and run these commands from the project root:
+linking the virtual utility stylesheet. Move `index.html`, `app.css`, and the
+browser code into `src/`. Keep the theme config outside `src/` so the CLI does
+not scan it as an authored stylesheet. To keep the custom spacing from the
+preceding example, create `windrust.config.css` in the project root:
+
+```css
+@theme { --spacing-card: 1.125rem; }
+```
+
+Run the watcher from the project root:
 
 ```sh
 mkdir -p .windrust
-windrust watch -o .windrust/dev.css src
+windrust watch --config windrust.config.css -o .windrust/dev.css src
 ```
 
-Replace the virtual `href="windrust"` link in `src/index.html` with this absolute
-URL so Bun leaves it outside the HTML asset bundle:
+Replace both stylesheet links in `src/index.html` with this absolute URL.
+The CLI processes `src/app.css` (including its `@apply` rules) and includes it
+in `dev.css`, so no separate `app.css` link is needed. The absolute URL keeps
+`dev.css` outside Bun's HTML asset bundle:
 
 ```html
 <link rel="stylesheet" href="http://127.0.0.1:3000/windrust.dev.css">
 ```
 
-Run the following local development server after the first CSS build:
+Replace the root `server.ts` with this local development server. If you only
+used the WindRust plugin for the removed stylesheet links, remove it from
+`[serve.static].plugins` in `bunfig.toml`.
 
 ```ts
 import homepage from "./src/index.html";
@@ -153,6 +165,7 @@ import homepage from "./src/index.html";
 Bun.serve({
   hostname: "127.0.0.1",
   port: 3000,
+  development: { hmr: true, console: true },
   routes: {
     "/": homepage,
     "/windrust.dev.css": () => new Response(Bun.file("./.windrust/dev.css"), {
@@ -165,8 +178,14 @@ Bun.serve({
 });
 ```
 
-The CLI also processes CSS files in its input directory. Remove a separate
-`app.css` link if the CLI already includes that file in `dev.css`.
+After the first CSS build, keep the watcher running and start the server in
+another terminal:
+
+```sh
+bun --hot server.ts
+```
+
+Open `http://127.0.0.1:3000/`.
 The CLI watches the input files directly, so additions, edits and deletions
 affect the next stylesheet response independently of Bun's bundle. It scans the
 directory you pass, not the import graph: a file still present under `src/` can
