@@ -604,6 +604,8 @@ fn composes_gradient_directions_and_color_stops() {
         ("via-30%", "--tw-gradient-via-position", "30%"),
         ("to-90%", "--tw-gradient-to-position", "90%"),
         ("from-[2rem]", "--tw-gradient-from-position", "2rem"),
+        ("from-[var(--offset)]", "--tw-gradient-from-position", "var(--offset)"),
+        ("via-[VAR(--offset,_25%)]", "--tw-gradient-via-position", "VAR(--offset, 25%)"),
         ("from-[percentage:20%]", "--tw-gradient-from-position", "20%"),
         ("to-[percentage:120%]", "--tw-gradient-to-position", "120%"),
         ("from-(length:--start)", "--tw-gradient-from-position", "var(--start)"),
@@ -629,6 +631,22 @@ fn composes_gradient_directions_and_color_stops() {
     ] {
         resolve(&parse(candidate).expect("gradient direction is valid"), &theme, &registry)
             .expect("gradient direction resolves");
+    }
+}
+
+#[test]
+fn gradient_positions_reject_malformed_variable_references() {
+    for candidate in [
+        "from-[var(--a)junk]",
+        "via-[var(--a)var(--b)]",
+        "to-[var(--)]",
+        "from-[var(not-a-custom-property)]",
+        "via-[var(--a_--b)]",
+    ] {
+        let parsed = parse(candidate).expect("candidate structure is valid");
+        let err = resolve(&parsed, &Theme::default(), &UtilityRegistry::default())
+            .expect_err("a malformed reference is not a gradient stop");
+        assert_eq!(err.kind(), UtilityErrorKind::InvalidValue, "{candidate}");
     }
 }
 

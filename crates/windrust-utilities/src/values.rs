@@ -2121,8 +2121,44 @@ pub(super) fn gradient_stop_position(
         .strip_suffix('%')
         .and_then(|numeric| numeric.parse::<f64>().ok())
         .is_some_and(|numeric| numeric.is_finite());
-    Ok((percentage || valid_length_value(&candidate, true) || candidate.starts_with("var(--"))
-        .then_some(candidate))
+    // A malformed var() cannot be interpreted as a length *or* a stop color.
+    // In particular, do not let the generic CSS function check accept a second
+    // function (or other trailing tokens) after the reference.
+    if candidate.get(..4).is_some_and(|head| head.eq_ignore_ascii_case("var(")) {
+        if !is_complete_var_reference(&candidate) {
+            return Err(UtilityError::new(
+                UtilityErrorKind::InvalidValue,
+                family,
+                Some(&candidate),
+            ));
+        }
+        return Ok(Some(candidate));
+    }
+    Ok((percentage || valid_length_value(&candidate, true)).then_some(candidate))
+}
+
+fn is_complete_var_reference(value: &str) -> bool {
+    let mut input = cssparser::ParserInput::new(value);
+    cssparser::Parser::new(&mut input)
+        .parse_entirely(|parser| {
+            parser.expect_function_matching("var")?;
+            parser.parse_nested_block(|body| {
+                let name = body.expect_ident()?;
+                if !name.starts_with("--") || name.len() <= 2 {
+                    return Err(body.new_custom_error::<_, ()>(()));
+                }
+                if !body.is_exhausted() {
+                    body.expect_comma()?;
+                    // A var() fallback is an arbitrary CSS token sequence. The
+                    // fragment check has already validated its delimiter balance.
+                    while !body.is_exhausted() {
+                        body.next()?;
+                    }
+                }
+                Ok(())
+            })
+        })
+        .is_ok()
 }
 
 pub(super) fn border_style_value(value: ValueAst<'_>) -> Option<&'static str> {

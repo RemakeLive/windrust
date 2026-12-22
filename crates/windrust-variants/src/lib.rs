@@ -674,6 +674,12 @@ fn apply_one(
                 return apply_definition(name, definition, rule);
             }
             if let Some(value) = value {
+                if matches!(name, "cq" | "cq-max" | "@" | "@max") {
+                    return apply_container_width_variant(name, value, modifier, rule, theme);
+                }
+                if modifier.is_some() {
+                    return Err(VariantError::new(VariantErrorKind::InvalidValue, name, modifier));
+                }
                 if matches!(name, "data" | "aria") {
                     return apply_attribute(name, value, rule);
                 }
@@ -693,9 +699,6 @@ fn apply_one(
                 }
                 if matches!(name, "min" | "max") {
                     return apply_width_variant(name, value, rule, theme);
-                }
-                if matches!(name, "cq" | "cq-max" | "@" | "@max") {
-                    return apply_container_width_variant(name, value, modifier, rule, theme);
                 }
                 return Err(VariantError::new(
                     VariantErrorKind::InvalidValue,
@@ -1879,6 +1882,25 @@ mod tests {
             let mut document = windrust_css_ir::CssDocument::new();
             document.push(rule);
             assert_eq!(document.to_css(CssSerializationMode::Minified), expected);
+        }
+    }
+
+    #[test]
+    fn rejects_modifiers_that_value_bearing_variants_cannot_consume() {
+        for raw in [
+            "data-[state=open]/sidebar:p-4",
+            "aria-[expanded=true]/label:p-4",
+            "supports-[display:grid]/q:p-4",
+            "has-[img]/label:p-4",
+            "not-[.hidden]/label:p-4",
+            "in-[.parent]/label:p-4",
+            "min-[40rem]/q:p-4",
+            "max-[40rem]/q:p-4",
+        ] {
+            let candidate = parse(raw).expect("candidate syntax is valid");
+            let error = apply(&candidate, base_rule(), &Theme::default(), &VariantRegistry::new())
+                .expect_err("unsupported variant modifiers must not be ignored");
+            assert_eq!(error.kind(), super::VariantErrorKind::InvalidValue, "{raw}");
         }
     }
 
