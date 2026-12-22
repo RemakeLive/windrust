@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { compactPath, expandArg, spawnEnv, tokenize } from "./lib/exec.mjs";
@@ -94,4 +96,41 @@ test("expandArg expands a directory glob without a shell", () => {
     "test/index.test.mjs",
     "test/native.test.mjs"
   ]);
+});
+
+test("native build calls the N-API CLI with the bounded environment", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "windrust-native-env-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const preload = join(directory, "child.cjs");
+  const output = join(directory, "spawn.json");
+  writeFileSync(preload, `
+    const { writeFileSync } = require("node:fs");
+    const childProcess = require("node:child_process");
+    const record = (file, args, options) => {
+      const { npm_package_test_noise, CARGO_TARGET_DIR } = options.env ?? process.env;
+      writeFileSync(process.env.TEST_SPAWN_LOG, JSON.stringify({ file, args, npm_package_test_noise, CARGO_TARGET_DIR }));
+      return { status: 0 };
+    };
+    childProcess.spawnSync = record;
+    childProcess.execFileSync = record;
+    require("node:module").syncBuiltinESMExports();
+  `);
+  const result = spawnSync(process.execPath, [
+    "--require", preload, fileURLToPath(new URL("./js-tasks.mjs", import.meta.url)),
+    "build:native", "--target", "x86_64-unknown-linux-gnu", "--", "-j2"
+  ], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      TEST_SPAWN_LOG: output,
+      npm_package_test_noise: "drop",
+      CARGO_TARGET_DIR: directory
+    }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const command = JSON.parse(readFileSync(output, "utf8"));
+  assert.match(command.args[0], /@napi-rs[\\/]cli[\\/]dist[\\/]cli.js$/);
+  assert.deepEqual(command.args.slice(-5), ["--target", "x86_64-unknown-linux-gnu", "--", "--locked", "-j2"]);
+  assert.equal(command.CARGO_TARGET_DIR, directory);
+  assert.equal(command.npm_package_test_noise, undefined);
 });
