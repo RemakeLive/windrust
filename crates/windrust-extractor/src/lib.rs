@@ -175,9 +175,7 @@ pub fn extract_with_mode(
             for candidate in extract_with_mode(source, ExtractionMode::Text, framework)? {
                 let index =
                     decoded.partition_point(|span| span.end <= candidate.span.start() as usize);
-                if !decoded
-                    .get(index)
-                    .is_some_and(|span| span.start < candidate.span.end() as usize)
+                if decoded.get(index).is_none_or(|span| span.start >= candidate.span.end() as usize)
                     && seen.insert(candidate.span())
                 {
                     candidates.push(ExtractedCandidate::with_mode(

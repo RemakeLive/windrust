@@ -1311,7 +1311,7 @@ fn markup_classes(source: &str) -> Vec<MarkupClass> {
                             Some(content)
                         };
                         if let Some(static_text) = static_text.filter(|text| {
-                            !text.contains('\\') && !(quote == b'`' && text.contains("${"))
+                            !(text.contains('\\') || (quote == b'`' && text.contains("${")))
                         }) {
                             let content_start = open + 1 + usize::from(dynamic_binding);
                             regions.push(MarkupClass {
