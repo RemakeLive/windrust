@@ -305,18 +305,16 @@ impl<'s> Resolver<'s> {
                         PropOrSpread::Spread(spread) => {
                             self.visit(&spread.expr, depth + 1, from_script)
                         }
-                        PropOrSpread::Prop(property) if from_script => {
-                            if let Prop::KeyValue(property) = property.as_ref() {
-                                match &property.key {
-                                    PropName::Str(key) => self.record(key.span, true),
-                                    PropName::Ident(key) => self.record(key.span, false),
-                                    PropName::Computed(key) => {
-                                        self.visit(&key.expr, depth + 1, true)
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
+                        PropOrSpread::Prop(property) if from_script => match property.as_ref() {
+                            Prop::KeyValue(property) => match &property.key {
+                                PropName::Str(key) => self.record(key.span, true),
+                                PropName::Ident(key) => self.record(key.span, false),
+                                PropName::Computed(key) => self.visit(&key.expr, depth + 1, true),
+                                _ => {}
+                            },
+                            Prop::Shorthand(key) => self.record(key.span, false),
+                            _ => {}
+                        },
                         _ => {}
                     }
                 }
@@ -1113,6 +1111,20 @@ mod tests {
             const nested = source.nested;
             const wrapped = ref(source.computedClass);
             const cyclic = reactive({nested: cyclic});
+            const shadowCheck = {
+                get item() {
+                    if (flag) { var ref = other; }
+                    return ref('p-98');
+                }
+            };
+            function scopeCheck() {
+                const source = other;
+                return source.nested.available;
+            }
+            function destructureScopeCheck() {
+                const object = other;
+                return object.available;
+            }
         "#;
         for (binding, expected) in [
             ("selected", "p-4"),
@@ -1132,7 +1144,7 @@ mod tests {
         }
         assert!(vue_class_literal_ranges(
             script,
-            ["[source.ignored, source.nested[dynamic], cyclic.nested.missing]"]
+            ["[source.ignored, source.nested[dynamic], cyclic.nested.missing, shadowCheck.item, scopeCheck(), destructureScopeCheck()]"]
         )
         .unwrap()
         .is_empty());

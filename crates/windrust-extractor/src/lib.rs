@@ -216,7 +216,7 @@ fn extract_source(
     for binding in &template.vue_bindings {
         ranges.extend(string_ranges(source.as_bytes(), binding.start, binding.end));
         #[cfg(feature = "script-extraction")]
-        if let Some(expression) = source.get(binding.clone()) {
+        if let Some(expression) = source.get(binding.clone()).filter(|value| value.contains('{')) {
             ranges.extend(
                 windrust_swc::vue_class_identifier_ranges(expression)
                     .into_iter()
@@ -496,7 +496,7 @@ fn template_regions(
                 elements.pop();
             }
         } else if !self_closing {
-            if let Some(close) = raw_element_close(name) {
+            if let Some(close) = raw_element_close(name, framework) {
                 let closing = close.find_at(source, cursor);
                 #[cfg(feature = "script-extraction")]
                 if is_script
@@ -795,7 +795,7 @@ fn is_void_element(name: &[u8]) -> bool {
     .any(|element| element.eq_ignore_ascii_case(name))
 }
 
-fn raw_element_close(name: &[u8]) -> Option<&'static Regex> {
+fn raw_element_close(name: &[u8], framework: Framework) -> Option<&'static Regex> {
     static SCRIPT: OnceLock<Regex> = OnceLock::new();
     static STYLE: OnceLock<Regex> = OnceLock::new();
     static TEXTAREA: OnceLock<Regex> = OnceLock::new();
@@ -817,6 +817,11 @@ fn raw_element_close(name: &[u8]) -> Option<&'static Regex> {
     ]
     .into_iter()
     .find(|(tag, _)| name.eq_ignore_ascii_case(tag.as_bytes()))?;
+    if framework != Framework::Html && !matches!(tag, "script" | "style") && name != tag.as_bytes()
+    {
+        // Framework templates can resolve PascalCase names such as <Title> as components.
+        return None;
+    }
     Some(cache.get_or_init(|| {
         // An appropriate HTML end tag can have attributes or a stray slash.
         // Match the tag-name boundary and do not stop at a quoted '>'.
@@ -956,6 +961,12 @@ mod tests {
             <title><div class="gap-99"></title/><script></ScRiPt junk><style></style  junk>
             <iframe><i class="z-99"></iframe><div class="p-4">"#;
         assert_eq!(raws(source), ["p-4"]);
+        let component = r#"<Title><div class="grid"></div></Title>"#;
+        let candidates = extract_for_framework(component, Framework::Vue).unwrap();
+        assert_eq!(
+            candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>(),
+            ["grid"]
+        );
     }
 
     #[test]
@@ -992,8 +1003,7 @@ mod tests {
     #[cfg(feature = "script-extraction")]
     #[test]
     fn vue_static_template_class_object_keys_do_not_require_script_setup() {
-        let source =
-            r#"<div :class="[ { active: selected, hidden: !flag }, use({ ignored: flag }) ]" />"#;
+        let source = r#"<div :class="[ { active, hidden: !flag }, use({ ignored: flag }) ]" />"#;
         let candidates = extract_for_framework(source, Framework::Vue).unwrap();
         assert_eq!(
             candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>(),
