@@ -19,11 +19,23 @@ function clamp(value: number): number {
 }
 
 function startDrag(event: PointerEvent) {
-  const root = (event.currentTarget as HTMLElement).closest(props.containerSelector) as HTMLElement | null
+  const target = event.currentTarget as HTMLElement
+  const root = target.closest(props.containerSelector) as HTMLElement | null
   if (!root) return
   const rect = root.getBoundingClientRect()
   const stackedVertical = props.orientation === 'vertical'
     && window.matchMedia('(max-width: 720px)').matches
+  // Capture the pointer so move/up keep arriving at this element even when
+  // the drag crosses the preview iframe; without capture the iframe's
+  // browsing context swallows them and the drag stalls (and never ends).
+  let captured = false
+  try {
+    target.setPointerCapture(event.pointerId)
+    captured = true
+  } catch {
+    // Synthetic events may carry no active pointer; fall back to window.
+  }
+  const listenTarget: EventTarget = captured ? target : window
   const move = (moveEvent: PointerEvent) => {
     const pct = props.orientation === 'vertical' && !stackedVertical
       ? (moveEvent.clientX - rect.left) / rect.width * 100
@@ -31,13 +43,18 @@ function startDrag(event: PointerEvent) {
     emit('update:modelValue', clamp(pct))
   }
   const up = () => {
-    window.removeEventListener('pointermove', move)
-    window.removeEventListener('pointerup', up)
+    listenTarget.removeEventListener('pointermove', move)
+    listenTarget.removeEventListener('pointerup', up)
+    listenTarget.removeEventListener('pointercancel', up)
+    if (captured && target.hasPointerCapture(event.pointerId)) {
+      target.releasePointerCapture(event.pointerId)
+    }
     emit('dragend')
   }
   emit('dragstart')
-  window.addEventListener('pointermove', move)
-  window.addEventListener('pointerup', up)
+  listenTarget.addEventListener('pointermove', move)
+  listenTarget.addEventListener('pointerup', up)
+  listenTarget.addEventListener('pointercancel', up)
   event.preventDefault()
 }
 
