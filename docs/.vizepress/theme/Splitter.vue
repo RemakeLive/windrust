@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+
 const props = defineProps<{
   orientation: 'vertical' | 'horizontal'
   modelValue: number
@@ -14,6 +16,25 @@ const emit = defineEmits<{
   dragend: []
 }>()
 
+// Below the stacking breakpoint a vertical splitter renders as a horizontal
+// divider, so aria-orientation must follow the displayed axis, not the prop.
+const stacked = ref(false)
+let mediaQuery: MediaQueryList | undefined
+function syncStacked() {
+  stacked.value = mediaQuery?.matches ?? false
+}
+onMounted(() => {
+  mediaQuery = window.matchMedia('(max-width: 720px)')
+  syncStacked()
+  mediaQuery.addEventListener('change', syncStacked)
+})
+onBeforeUnmount(() => {
+  mediaQuery?.removeEventListener('change', syncStacked)
+})
+const orientationAttr = computed(() =>
+  props.orientation === 'vertical' && !stacked.value ? 'vertical' : 'horizontal',
+)
+
 function clamp(value: number): number {
   return Math.min(props.max, Math.max(props.min, value))
 }
@@ -23,8 +44,7 @@ function startDrag(event: PointerEvent) {
   const root = target.closest(props.containerSelector) as HTMLElement | null
   if (!root) return
   const rect = root.getBoundingClientRect()
-  const stackedVertical = props.orientation === 'vertical'
-    && window.matchMedia('(max-width: 720px)').matches
+  const stackedVertical = props.orientation === 'vertical' && stacked.value
   // Capture the pointer so move/up keep arriving at this element even when
   // the drag crosses the preview iframe; without capture the iframe's
   // browsing context swallows them and the drag stalls (and never ends).
@@ -75,6 +95,7 @@ function onKey(event: KeyboardEvent) {
     class="wr-splitter"
     :class="{ 'wr-splitter--row': orientation === 'horizontal' }"
     role="separator"
+    :aria-orientation="orientationAttr"
     tabindex="0"
     :aria-label="label"
     :aria-valuemin="min"
