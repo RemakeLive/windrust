@@ -16,6 +16,7 @@
     "@remakelive/vizepress": "https://github.com/RemakeLive/vizepress/releases/download/v0.1.0-alpha.0/remakelive-vizepress-0.1.0-alpha.0.tar.gz",
     "@windrust/wasm": "https://github.com/RemakeLive/windrust/releases/download/v0.2.0/windrust-wasm-0.2.0.tgz",
     "playwright": "1.66.0",
+    "prismjs": "^1.30.0",
     "vue": "3.5.47"
   },
   "overrides": {
