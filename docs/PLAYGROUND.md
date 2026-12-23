@@ -18,14 +18,15 @@ Try a preset, then change a value or add a [variant](./VARIANTS.md).
 ## What runs here
 
 The editor passes your individual class tokens directly to the released
-[WebAssembly compiler](./WASM.md) using its native preset. It shows the resulting
-stylesheet as text. It never applies your CSS to the page or sends your input to a server.
+[WebAssembly compiler](./WASM.md) using an extended preset that adds the full slate,
+indigo and emerald scales on top of the native one. It shows the resulting stylesheet
+as text. It never applies your CSS to the page or sends your input to a server.
 
 In HTML mode, the browser's native HTML parser (`DOMParser`) parses your markup in place:
 the editor extracts every `class` attribute in document order and compiles those tokens.
 **Open editor** expands the source into a modal editor; inside it, the **HTML** tab shows
 the normalized markup and the **Preview** tab renders the parsed markup with the generated
-stylesheet inside a sandboxed frame, with any `<script>` elements removed — still without
+stylesheet inside a sandboxed frame, where scripts stay inert — still without
 sending anything to a server. HTML mode accepts markup up to 100,000 characters.
 
 The compiler sorts rules by their cascade order. Reordering the input can leave the output

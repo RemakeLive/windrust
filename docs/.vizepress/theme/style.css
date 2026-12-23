@@ -115,7 +115,7 @@
 .wr-editor textarea { resize: vertical; tab-size: 2 }
 .wr-preview-wrap { padding-bottom: 14px }
 .wr-preview {
-  display: block; width: calc(100% - 40px); height: 300px; margin: 0 20px;
+  display: block; width: 100%; min-width: 0; height: 300px; margin: 0;
   background: #fff; border: 1px solid #494b53; border-radius: 7px;
 }
 .wr-empty { margin: 0; padding: 0 20px 16px; color: #8b8e99; font-size: 13px }
@@ -221,14 +221,14 @@
 }
 .wr-splitter:hover::before, .wr-splitter:focus-visible::before { background: #ff925b }
 .wr-dragging { user-select: none; cursor: col-resize }
-.wr-modal-source { display: flex; min-width: 0; padding: 14px 0 14px 14px }
-.wr-modal-source .wr-code { flex: 1; height: auto; margin: 0 }
+.wr-modal-source { display: flex; min-width: 0; min-height: 0; overflow: hidden; padding: 14px 0 14px 14px }
+.wr-modal-source .wr-code { flex: 1; height: auto; margin: 0; min-height: 0 }
 .wr-modal-right {
   display: grid; min-width: 0; min-height: 0;
   grid-template-rows: minmax(0, var(--wr-preview-split, 55%)) 8px minmax(0, 1fr);
   transition: grid-template-rows .18s ease;
 }
-.wr-preview-pane { display: flex; flex-direction: column; min-height: 0; overflow: hidden }
+.wr-preview-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden }
 .wr-preview-toggle {
   display: flex; flex: none; align-items: center; gap: 7px; padding: 14px 20px 8px;
   color: #bcbfc9; font-size: 13px; font-weight: 550; text-align: left;
@@ -236,9 +236,9 @@
 .wr-preview-toggle:hover { color: white }
 .wr-chevron { margin-left: auto; transition: transform .18s ease }
 .wr-chevron--closed { transform: rotate(-90deg) }
-.wr-preview-pane .wr-preview-wrap { flex: 1; display: flex; flex-direction: column; min-height: 0 }
+.wr-preview-pane .wr-preview-wrap { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 0 20px 12px }
 .wr-preview-pane .wr-preview { flex: 1; height: auto; min-height: 0 }
-.wr-css-pane { display: flex; flex-direction: column; min-height: 0; padding-top: 2px }
+.wr-css-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding-top: 2px }
 .wr-editor .wr-css-pane pre { height: auto; flex: 1; min-height: 0 }
 .wr-splitter--row { cursor: row-resize }
 .wr-splitter--row::before { left: 0; right: 0; top: 50%; bottom: auto; width: auto; height: 2px; transform: translateY(-50%) }
@@ -273,7 +273,7 @@
   .wr-editor pre.wr-gutter, .wr-editor pre.wr-highlight { font-size: 16px }
   .wr-filebar { padding-inline: 12px }
   .wr-css-head { padding-inline: 12px }
-  .wr-preview { margin-inline: 12px; width: calc(100% - 24px) }
+  .wr-preview-pane .wr-preview-wrap { padding-inline: 12px }
   .wr-empty { padding-inline: 12px }
   .wr-editor pre { padding-inline: 12px }
   .wr-samples { gap: 2px }

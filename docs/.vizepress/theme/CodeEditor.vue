@@ -47,7 +47,7 @@ function syncScroll(event: Event) {
   >
     <pre class="wr-gutter" aria-hidden="true"><code>{{ lineNumbers }}</code></pre>
     <div class="wr-edit">
-      <pre class="wr-highlight" aria-hidden="true"><code v-html="highlighted"></code></pre>
+      <pre class="wr-highlight" aria-hidden="true"><code v-html="highlighted + '\n'"></code></pre>
       <textarea
         :id="id"
         :value="modelValue"

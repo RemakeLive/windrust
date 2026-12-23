@@ -16,6 +16,51 @@ type Mode = 'classes' | 'html'
 
 const MAX_HTML_CHARS = 100_000
 
+// The native preset only ships a minimal palette; extend it with the full
+// slate/indigo/emerald scales and common steps so everyday Tailwind markup
+// compiles in the playground as users expect.
+const PLAYGROUND_CONFIG = `@theme {
+  --color-slate-50: #f8fafc;
+  --color-slate-100: #f1f5f9;
+  --color-slate-200: #e2e8f0;
+  --color-slate-300: #cbd5e1;
+  --color-slate-400: #94a3b8;
+  --color-slate-500: #64748b;
+  --color-slate-600: #475569;
+  --color-slate-700: #334155;
+  --color-slate-800: #1e293b;
+  --color-slate-900: #0f172a;
+  --color-slate-950: #020617;
+  --color-indigo-50: #eef2ff;
+  --color-indigo-100: #e0e7ff;
+  --color-indigo-200: #c7d2fe;
+  --color-indigo-300: #a5b4fc;
+  --color-indigo-400: #818cf8;
+  --color-indigo-600: #4f46e5;
+  --color-indigo-700: #4338ca;
+  --color-indigo-800: #3730a3;
+  --color-indigo-900: #312e81;
+  --color-indigo-950: #1e1b4b;
+  --color-emerald-50: #ecfdf5;
+  --color-emerald-100: #d1fae5;
+  --color-emerald-200: #a7f3d0;
+  --color-emerald-300: #6ee7b7;
+  --color-emerald-400: #34d399;
+  --color-emerald-600: #059669;
+  --color-emerald-700: #047857;
+  --color-emerald-800: #065f46;
+  --color-emerald-900: #064e3b;
+  --color-emerald-950: #022c22;
+  --color-gray-200: #e5e7eb;
+  --color-gray-300: #d1d5db;
+  --color-gray-400: #9ca3af;
+  --color-gray-600: #4b5563;
+  --color-gray-700: #374151;
+  --color-gray-800: #1f2937;
+  --radius-xl: 0.75rem;
+  --radius-2xl: 1rem;
+}`
+
 const classPresets = [
   ['Layout', 'flex gap-4 p-4'],
   ['Responsive', 'grid md:grid-cols-3 gap-4'],
@@ -53,7 +98,6 @@ let compiler: WasmCompiler | undefined
 let active = true
 let resetCopy: ReturnType<typeof setTimeout>
 let timer: ReturnType<typeof setTimeout>
-let parsedDocument: Document | undefined
 let parsedIsDocument = false
 
 function escapeText(text: string): string {
@@ -77,15 +121,10 @@ const highlightedSource = computed(() =>
 )
 const highlightedCss = computed(() => highlight(css.value, 'css'))
 
-/// Parses markup with the browser HTML parser and collects class tokens in
-/// document order.
-function parseMarkup(source: string): readonly string[] {
-  const doc = new DOMParser().parseFromString(source, 'text/html')
-  parsedDocument = doc
-  parsedIsDocument = /<!doctype\s+html/i.test(source) || /<html[\s>]/i.test(source)
-  const seen = new Set<string>()
-  const tokens: string[] = []
-  doc.querySelectorAll('[class]').forEach(element => {
+/// Collects class tokens under a node, descending into template contents
+/// and shadow roots, which querySelectorAll alone does not pierce.
+function collectTokens(root: ParentNode, seen: Set<string>, tokens: string[]): void {
+  root.querySelectorAll('[class]').forEach(element => {
     for (const token of (element.getAttribute('class') ?? '').split(/\s+/)) {
       if (token && !seen.has(token)) {
         seen.add(token)
@@ -93,39 +132,42 @@ function parseMarkup(source: string): readonly string[] {
       }
     }
   })
+  root.querySelectorAll('template').forEach(template => {
+    if (template.content) collectTokens(template.content, seen, tokens)
+  })
+  root.querySelectorAll('*').forEach(element => {
+    if (element instanceof Element && element.shadowRoot) {
+      collectTokens(element.shadowRoot, seen, tokens)
+    }
+  })
+}
+
+/// Parses markup with the browser HTML parser and collects class tokens.
+function parseMarkup(source: string): readonly string[] {
+  const doc = new DOMParser().parseFromString(source, 'text/html')
+  parsedIsDocument = /<!doctype\s+html/i.test(source) || /<html[\s>]/i.test(source)
+  const seen = new Set<string>()
+  const tokens: string[] = []
+  collectTokens(doc, seen, tokens)
   return tokens
 }
 
-function stripScripts(root: Element): void {
-  root.querySelectorAll('script').forEach(node => node.remove())
-}
-
-/// Builds a standalone document for the sandboxed preview iframe: the parsed
-/// markup (scripts removed) plus the generated stylesheet in `<head>`.
+/// Builds the sandboxed preview document from the current markup verbatim,
+/// injecting the generated stylesheet into `<head>` and into every
+/// declarative shadow template. Scripts stay inert under `sandbox=""`.
 function buildPreview(generatedCss: string): string {
-  if (!parsedDocument || !generatedCss) return ''
-  const doc = parsedDocument
+  if (!generatedCss) return ''
+  const style = `<style>${generatedCss}</style>`
+  const withShadowStyles = htmlInput.value.replace(/<template\b[^>]*>/gi, tag =>
+    /shadowrootmode/i.test(tag) ? tag + style : tag
+  )
   if (parsedIsDocument) {
-    const html = doc.documentElement.cloneNode(true) as Element
-    stripScripts(html)
-    let head = html.querySelector('head')
-    if (!head) {
-      head = doc.createElement('head')
-      html.prepend(head)
-    }
-    const style = doc.createElement('style')
-    style.textContent = generatedCss
-    head.prepend(style)
-    return '<!doctype html>\n' + html.outerHTML
+    const withHead = withShadowStyles.replace(/<head\b[^>]*>/i, tag => tag + style)
+    if (withHead !== withShadowStyles) return withHead
+    const withDoctype = withShadowStyles.replace(/^(\s*<!doctype[^>]*>)/i, `$1${style}`)
+    return withDoctype !== withShadowStyles ? withDoctype : style + withShadowStyles
   }
-  const out = document.implementation.createHTMLDocument('Preview')
-  const style = out.createElement('style')
-  style.textContent = generatedCss
-  out.head.append(style)
-  const body = doc.body.cloneNode(true) as Element
-  stripScripts(body)
-  out.body.append(...[...body.childNodes])
-  return out.documentElement.outerHTML
+  return `<!doctype html><html><head><meta charset="utf-8">${style}</head><body>${withShadowStyles}</body></html>`
 }
 
 function compile() {
@@ -193,7 +235,7 @@ watch([input, htmlInput, mode], () => {
 onMounted(async () => {
   try {
     const { createBundledWasmCompiler } = await import('@windrust/wasm')
-    const instance = await createBundledWasmCompiler({ pretty: true })
+    const instance = await createBundledWasmCompiler({ pretty: true, config: PLAYGROUND_CONFIG })
     if (!active) return instance.free()
     compiler = instance
     compile()
