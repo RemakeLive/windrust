@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   modelValue: string
   highlighted: string
   id: string
@@ -9,7 +9,10 @@ const props = defineProps<{
   placeholder?: string
   compact?: boolean
   collapsed?: boolean
-}>()
+  maxlength?: number
+}>(), {
+  maxlength: 100_000
+})
 
 const emit = defineEmits<{
   'update:modelValue': [value: string]
@@ -49,7 +52,7 @@ function syncScroll(event: Event) {
         :id="id"
         :value="modelValue"
         rows="5"
-        maxlength="8192"
+        :maxlength="maxlength"
         wrap="off"
         :placeholder="placeholder"
         spellcheck="false"

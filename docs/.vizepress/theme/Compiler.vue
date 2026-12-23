@@ -14,6 +14,8 @@ import 'prismjs/components/prism-css'
 
 type Mode = 'classes' | 'html'
 
+const MAX_HTML_CHARS = 100_000
+
 const classPresets = [
   ['Layout', 'flex gap-4 p-4'],
   ['Responsive', 'grid md:grid-cols-3 gap-4'],
@@ -69,7 +71,10 @@ function highlight(code: string, language: 'markup' | 'css'): string {
   return grammar ? prism.highlight(code, grammar as never, language) : escapeText(code)
 }
 
-const highlightedSource = computed(() => highlight(htmlInput.value, 'markup'))
+const highlightedSource = computed(() =>
+  // Prism stays responsive on huge pastes by falling back to plain text.
+  htmlInput.value.length > 50_000 ? escapeText(htmlInput.value) : highlight(htmlInput.value, 'markup')
+)
 const highlightedCss = computed(() => highlight(css.value, 'css'))
 
 /// Parses markup with the browser HTML parser and collects class tokens in
@@ -133,12 +138,12 @@ function compile() {
   let tokens: readonly string[]
   let tokenLimit: number
   if (mode.value === 'html') {
-    if (htmlInput.value.length > 8192) {
-      status.value = 'HTML is too large (max 8192 characters)'
+    if (htmlInput.value.length > MAX_HTML_CHARS) {
+      status.value = `HTML is too large (max ${MAX_HTML_CHARS} characters)`
       return
     }
     tokens = parseMarkup(htmlInput.value)
-    tokenLimit = 200
+    tokenLimit = 2_000
   } else {
     tokens = input.value.trim().split(/\s+/).filter(Boolean)
     tokenLimit = 40
@@ -165,9 +170,13 @@ function compile() {
     status.value = tokens.length
       ? count + (count === 1 ? ' rule' : ' rules')
       : mode.value === 'html' ? 'No classes in HTML' : 'Enter a class'
-    for (const token of new Set(tokens)) {
+    const unique = [...new Set(tokens)]
+    for (const token of unique.slice(0, 256)) {
       const { diagnostics } = JSON.parse(compiler.validate(token))
       for (const issue of diagnostics) notices.value.push(token + ' — ' + issue.message)
+    }
+    if (unique.length > 256) {
+      notices.value.push(`+${unique.length - 256} more classes not validated`)
     }
   } catch (error) {
     status.value = 'Compilation failed'

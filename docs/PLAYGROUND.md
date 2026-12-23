@@ -26,7 +26,7 @@ the editor extracts every `class` attribute in document order and compiles those
 **Open editor** expands the source into a modal editor; inside it, the **HTML** tab shows
 the normalized markup and the **Preview** tab renders the parsed markup with the generated
 stylesheet inside a sandboxed frame, with any `<script>` elements removed — still without
-sending anything to a server.
+sending anything to a server. HTML mode accepts markup up to 100,000 characters.
 
 The compiler sorts rules by their cascade order. Reordering the input can leave the output
 unchanged. Try `p-4 flex` and `flex p-4`, then remove `flex` to see its rule disappear.
