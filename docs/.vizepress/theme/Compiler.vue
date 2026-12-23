@@ -99,7 +99,7 @@ let compiler: WasmCompiler | undefined
 let active = true
 let resetCopy: ReturnType<typeof setTimeout>
 let timer: ReturnType<typeof setTimeout>
-let parsedIsDocument = false
+
 
 function escapeText(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -122,35 +122,10 @@ const highlightedSource = computed(() =>
 )
 const highlightedCss = computed(() => highlight(css.value, 'css'))
 
-/// Collects class tokens under a node, descending into template contents
-/// and shadow roots, which querySelectorAll alone does not pierce.
-function collectTokens(root: ParentNode, seen: Set<string>, tokens: string[]): void {
-  root.querySelectorAll('[class]').forEach(element => {
-    for (const token of (element.getAttribute('class') ?? '').split(/\s+/)) {
-      if (token && !seen.has(token)) {
-        seen.add(token)
-        tokens.push(token)
-      }
-    }
-  })
-  root.querySelectorAll('template').forEach(template => {
-    if (template.content) collectTokens(template.content, seen, tokens)
-  })
-  root.querySelectorAll('*').forEach(element => {
-    if (element instanceof Element && element.shadowRoot) {
-      collectTokens(element.shadowRoot, seen, tokens)
-    }
-  })
-}
-
-/// Parses markup with the browser HTML parser and collects class tokens.
-function parseMarkup(source: string): readonly string[] {
-  const doc = new DOMParser().parseFromString(source, 'text/html')
-  parsedIsDocument = /<!doctype\s+html/i.test(source) || /<html[\s>]/i.test(source)
-  const seen = new Set<string>()
-  const tokens: string[] = []
-  collectTokens(doc, seen, tokens)
-  return tokens
+/// Whether the markup is a full document rather than a fragment.
+/// Only the string-injection preview fallback needs this distinction.
+function isDocumentSource(source: string): boolean {
+  return /<!doctype\s+html/i.test(source) || /<html[\s>]/i.test(source)
 }
 
 function compile() {
@@ -160,39 +135,44 @@ function compile() {
   previewDoc.value = ''
   notices.value = []
   copyLabel.value = 'Copy CSS'
-  let tokens: readonly string[]
-  let tokenLimit: number
-  if (mode.value === 'html') {
-    if (htmlInput.value.length > MAX_HTML_CHARS) {
-      status.value = `HTML is too large (max ${MAX_HTML_CHARS} characters)`
-      return
-    }
-    tokens = parseMarkup(htmlInput.value)
-    tokenLimit = 2_000
-  } else {
-    tokens = input.value.trim().split(/\s+/).filter(Boolean)
-    tokenLimit = 40
-  }
-  if (tokens.length > tokenLimit) {
-    status.value = `Use at most ${tokenLimit} classes`
-    return
-  }
   try {
-    // The binding accepts byte spans. Normalize separators before computing offsets.
-    let offset = 0
-    const encoder = new TextEncoder()
-    const candidates = tokens.map(raw => {
-      const start = offset
-      const end = start + encoder.encode(raw).length
-      offset = end + 1
-      return { raw, start, end }
-    })
-    compiler.updateSourceWithCandidates('playground', tokens.join(' '), null, candidates)
+    let tokens: readonly string[]
+    if (mode.value === 'html') {
+      if (htmlInput.value.length > MAX_HTML_CHARS) {
+        status.value = `HTML is too large (max ${MAX_HTML_CHARS} characters)`
+        return
+      }
+      // Extraction runs in the core extractor, so the playground compiles
+      // exactly what the CLI and adapters see for the same markup.
+      const candidates = compiler.extractCandidates(htmlInput.value, 'playground.html')
+      tokens = candidates.map(candidate => candidate.raw)
+      if (tokens.length > 2_000) {
+        status.value = 'Use at most 2000 classes'
+        return
+      }
+      compiler.updateSourceWithCandidates('playground', htmlInput.value, 'playground.html', candidates)
+    } else {
+      tokens = input.value.trim().split(/\s+/).filter(Boolean)
+      if (tokens.length > 40) {
+        status.value = 'Use at most 40 classes'
+        return
+      }
+      // The binding accepts byte spans. Normalize separators before computing offsets.
+      let offset = 0
+      const encoder = new TextEncoder()
+      const candidates = tokens.map(raw => {
+        const start = offset
+        const end = start + encoder.encode(raw).length
+        offset = end + 1
+        return { raw, start, end }
+      })
+      compiler.updateSourceWithCandidates('playground', tokens.join(' '), null, candidates)
+    }
     const result = compiler.build()
     css.value = result.css
     if (mode.value === 'html') {
       const source = htmlInput.value
-      void buildPreviewHtml(source, result.css, parsedIsDocument).then(preview => {
+      void buildPreviewHtml(source, result.css, isDocumentSource(source)).then(preview => {
         if (active && mode.value === 'html' && htmlInput.value === source) {
           previewDoc.value = preview
         }
