@@ -12,7 +12,7 @@
       "MANIFEST.json"
     ]
   },
-  "file_count": 355,
+  "file_count": 362,
   "files": [
     ".cargo/config.toml",
     ".gitattributes",
@@ -42,6 +42,7 @@
     "crates/windrust-cli/tests/fixtures/basic.tsx",
     "crates/windrust-cli/tests/fixtures/custom.json",
     "crates/windrust-cli/tests/fixtures/html-reference.html",
+    "crates/windrust-cli/tests/fixtures/shadow.html",
     "crates/windrust-cli/tests/smoke.rs",
     "crates/windrust-compat/Cargo.toml",
     "crates/windrust-compat/src/lib.rs",
@@ -56,6 +57,7 @@
     "crates/windrust-compiler/tests/fixtures/diagnostics.json",
     "crates/windrust-compiler/tests/fixtures/duplicates.json",
     "crates/windrust-compiler/tests/fixtures/escaping.json",
+    "crates/windrust-compiler/tests/fixtures/vanilla-shadow.json",
     "crates/windrust-compiler/tests/fixtures/variants.json",
     "crates/windrust-config/Cargo.toml",
     "crates/windrust-config/src/lib.rs",
@@ -110,8 +112,13 @@
     "docs/.npmrc",
     "docs/.vizepress/config.ts",
     "docs/.vizepress/navigation.mjs",
+    "docs/.vizepress/theme/CodeEditor.vue",
     "docs/.vizepress/theme/Compiler.vue",
+    "docs/.vizepress/theme/EditorModal.vue",
     "docs/.vizepress/theme/Home.vue",
+    "docs/.vizepress/theme/PreviewPane.vue",
+    "docs/.vizepress/theme/Splitter.vue",
+    "docs/.vizepress/theme/htmlPreview.ts",
     "docs/.vizepress/theme/index.ts",
     "docs/.vizepress/theme/style.css",
     "docs/ADAPTERS.md",
