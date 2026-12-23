@@ -36,6 +36,28 @@ fn build_decodes_html_attribute_references_without_emitting_entity_fragments() {
 }
 
 #[test]
+fn build_compiles_declarative_shadow_template_utilities() {
+    let fixture = format!("{}/tests/fixtures/shadow.html", env!("CARGO_MANIFEST_DIR"));
+    let output = Command::new(env!("CARGO_BIN_EXE_windrust"))
+        .args(["build", "--pretty", &fixture])
+        .output()
+        .expect("CLI binary should start");
+
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{diagnostics}");
+    assert!(diagnostics.is_empty(), "{diagnostics}");
+    let css = String::from_utf8(output.stdout).expect("CLI CSS should be UTF-8");
+    // Utilities inside the declarative shadow template compile like unwrapped markup.
+    assert!(css.contains(".bg-indigo-600 {"), "{css}");
+    assert!(css.contains(".text-slate-200 {"), "{css}");
+    assert!(css.contains(".rounded-xl {"), "{css}");
+    assert!(css.contains(".bg-slate-50 {"), "{css}");
+    // Legacy <style> contents never become utilities or diagnostics.
+    assert!(!css.contains("legacy"), "{css}");
+    assert!(!css.contains("m-99"), "{css}");
+}
+
+#[test]
 fn compatibility_option_rejects_misspellings_and_accepts_explicit_custom_labels() {
     for command in ["explain", "validate"] {
         let output = Command::new(env!("CARGO_BIN_EXE_windrust"))

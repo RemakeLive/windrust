@@ -1,0 +1,10 @@
+{
+  "sources": [
+    {
+      "id": "src/shadow.html",
+      "content": "<!doctype html>\n<html>\n  <head>\n    <style>\n      .legacy-global { margin: 0; }\n      .legacy-global .legacy-fake::after { content: \"<div class=\\\"m-99\\\">\"; }\n    </style>\n  </head>\n  <body class=\"bg-slate-50\">\n    <main class=\"p-4\">\n      <template shadowrootmode=\"open\">\n        <section class=\"flex gap-4 rounded-xl bg-indigo-600 p-4 text-white\">\n          <span class=\"text-slate-200\">Scoped dashboard</span>\n        </section>\n      </template>\n    </main>\n  </body>\n</html>\n"
+    }
+  ],
+  "expected_css": ".flex{display:flex;}.p-4{padding:1rem;}.gap-4{gap:1rem;}.bg-slate-50{background-color:#f8fafc;}.bg-indigo-600{background-color:#4f46e5;}.text-slate-200{color:#e2e8f0;}.text-white{color:#fff;}.rounded-xl{border-radius:0.75rem;}",
+  "expected_diagnostics": []
+}

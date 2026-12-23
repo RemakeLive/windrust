@@ -2086,6 +2086,7 @@ dependencies = [
  "serde_json",
  "windrust-css-ir",
  "windrust-diagnostics",
+ "windrust-extractor",
  "windrust-scanner",
  "windrust-span",
  "windrust-syntax",

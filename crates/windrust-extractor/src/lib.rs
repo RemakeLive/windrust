@@ -1034,6 +1034,54 @@ mod tests {
     }
 
     #[test]
+    fn template_contents_contribute_candidates_like_unwrapped_markup() {
+        let inner = r#"<section class="flex p-4"><span class="bg-indigo-600 text-white">Scoped</span></section>"#;
+        let expected = extract_for_framework(inner, Framework::Html)
+            .unwrap()
+            .into_iter()
+            .map(|candidate| candidate.raw().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(expected, ["flex", "p-4", "bg-indigo-600", "text-white"]);
+
+        for (source, expected) in [
+            (format!(r#"<template shadowrootmode="open">{inner}</template>"#), expected.clone()),
+            (format!(r#"<template>{inner}</template>"#), expected.clone()),
+            (
+                format!(
+                    r#"<main class="grid"><template shadowrootmode="open">{inner}</template></main>"#
+                ),
+                ["grid", "flex", "p-4", "bg-indigo-600", "text-white"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            let raws = extract_for_framework(&source, Framework::Html)
+                .unwrap()
+                .into_iter()
+                .map(|candidate| candidate.raw().to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(raws, expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn legacy_style_content_does_not_leak_candidates_around_shadow_templates() {
+        let source = r##"<style>.legacy::after{content:"<div class=\"m-99\">";}.p-99{margin:0}</style><template shadowrootmode="open"><div class="p-4"></div></template>"##;
+        let candidates = extract_for_framework(source, Framework::Html).unwrap();
+        assert_eq!(candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>(), ["p-4"]);
+    }
+
+    #[test]
+    fn entity_encoded_classes_inside_shadow_templates_keep_decoding_provenance() {
+        let source = r#"<template shadowrootmode="open"><div class="p&#45;4"></div></template>"#;
+        let candidates = extract_for_framework(source, Framework::Html).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].raw(), "p&#45;4");
+        assert!(candidates[0].needs_html_attribute_decoding());
+    }
+
+    #[test]
     fn extracts_unquoted_classes_and_direct_braced_literals_only() {
         for framework in [Framework::Html, Framework::Vue, Framework::Svelte, Framework::Astro] {
             let source = r#"<div class=p-4 id=hidden><div class=p-6></div>"#;

@@ -3,8 +3,10 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
-use windrust_compiler::{Compiler, CompilerConfig, SourceInput};
+use windrust_compiler::{CandidateInput, Compiler, CompilerConfig, SourceInput};
 use windrust_css_ir::{BrowserTarget, CssSerializationMode};
+use windrust_extractor::{extract_for_framework, Framework};
+use windrust_scanner::ExtractionMode;
 use windrust_span::SourceId;
 use windrust_theme::ThemeBuilder;
 
@@ -61,9 +63,46 @@ fn run_fixture(input: &str) {
     }
     let mut compiler = Compiler::new(config);
     for source in fixture.sources {
-        compiler
-            .update_source(SourceInput::new(SourceId::new(source.id), source.content))
-            .expect("fixture source is valid");
+        // Mirror host dispatch (CLI, WASM, N-API): template sources are
+        // extracted with the framework extractor and handed to the compiler
+        // as validated candidates, so raw-text elements such as legacy
+        // <style> blocks never become candidates. Extensionless sources are
+        // bare candidate lists and keep the compiler's text scanner.
+        let extension = std::path::Path::new(&source.id)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase);
+        let framework = match extension.as_deref() {
+            Some("vue") => Some(Framework::Vue),
+            Some("svelte") => Some(Framework::Svelte),
+            Some("astro") => Some(Framework::Astro),
+            Some("html") | Some("htm") => Some(Framework::Html),
+            _ => None,
+        };
+        match framework {
+            Some(framework) => {
+                let candidates = extract_for_framework(&source.content, framework)
+                    .expect("fixture source extracts")
+                    .into_iter()
+                    .map(|candidate| {
+                        CandidateInput::new(candidate.raw(), candidate.span())
+                            .with_extraction_mode(ExtractionMode::Static)
+                            .with_html_attribute(candidate.needs_html_attribute_decoding())
+                    })
+                    .collect::<Vec<_>>();
+                compiler
+                    .update_source_with_candidates(
+                        SourceInput::new(SourceId::new(source.id), source.content),
+                        candidates,
+                    )
+                    .expect("fixture source is valid");
+            }
+            None => {
+                compiler
+                    .update_source(SourceInput::new(SourceId::new(source.id), source.content))
+                    .expect("fixture source is valid");
+            }
+        }
     }
 
     let output = compiler.build();
@@ -131,6 +170,11 @@ fn diagnostic_fixture() {
 #[test]
 fn leading_digit_escaping_fixture() {
     run_fixture(include_str!("fixtures/escaping.json"));
+}
+
+#[test]
+fn vanilla_shadow_document_fixture() {
+    run_fixture(include_str!("fixtures/vanilla-shadow.json"));
 }
 
 #[test]

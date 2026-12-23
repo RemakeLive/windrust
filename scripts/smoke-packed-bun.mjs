@@ -24,7 +24,7 @@ try {
   );
 
   requireInstalledNativePlatform(root, platform, { builtNative });
-  writeFileSync(join(root, "entry.html"), '<link rel="stylesheet" href="./app.css"><link rel="stylesheet" href="windrust"><main class="flex p-4"></main>\n');
+  writeFileSync(join(root, "entry.html"), '<link rel="stylesheet" href="./app.css"><link rel="stylesheet" href="windrust"><main class="flex p-4"></main><template shadowrootmode="open"><section class="bg-indigo-600"></section></template>\n');
   writeFileSync(join(root, "app.css"), '.button { @apply flex p-4; }\n');
   writeFileSync(
     join(root, "smoke.ts"),
@@ -39,7 +39,7 @@ const result = await Bun.build({
 if (!result.success) throw new Error(JSON.stringify(result.logs));
 const outputs = await Promise.all(result.outputs.map((output) => output.text()));
 const css = outputs.join("\\n");
-if (!css.includes(".flex") || !css.includes(".p-4") || !css.includes(".button")) throw new Error(css);
+if (!css.includes(".flex") || !css.includes(".p-4") || !css.includes(".button") || !css.includes(".bg-indigo-600")) throw new Error(css);
 console.log("packed Bun smoke passed");
 `
   );
