@@ -105,6 +105,17 @@ function escapeText(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
+let decodeTarget: HTMLTextAreaElement | undefined
+
+/// Decodes semicolon-terminated character references the way a browser reads
+/// attribute values, mirroring the compiler's HTML-attribute decoding.
+function decodeAttributeEntities(token: string): string {
+  if (!/&(#\d+|#x[\da-fA-F]+|[A-Za-z][\w]*);/.test(token)) return token
+  decodeTarget ??= document.createElement('textarea')
+  decodeTarget.innerHTML = token
+  return decodeTarget.value
+}
+
 /// Syntax-highlights code with Prism. Prism escapes token content, so the
 /// result is safe to bind with v-html; fall back to plain escaped text.
 function highlight(code: string, language: 'markup' | 'css'): string {
@@ -184,7 +195,11 @@ function compile() {
       : mode.value === 'html' ? 'No classes in HTML' : 'Enter a class'
     const unique = [...new Set(tokens)]
     for (const token of unique.slice(0, 256)) {
-      const { diagnostics } = JSON.parse(compiler.validate(token))
+      // HTML extraction preserves entity-encoded source text (e.g. `p&#45;4`);
+      // validate the decoded class the compiler actually generates, or the
+      // notice would misreport a utility that compiled fine.
+      const candidate = mode.value === 'html' ? decodeAttributeEntities(token) : token
+      const { diagnostics } = JSON.parse(compiler.validate(candidate))
       for (const issue of diagnostics) notices.value.push(token + ' — ' + issue.message)
     }
     if (unique.length > 256) {
