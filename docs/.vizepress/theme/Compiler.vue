@@ -107,10 +107,11 @@ function escapeText(text: string): string {
 
 let decodeTarget: HTMLTextAreaElement | undefined
 
-/// Decodes semicolon-terminated character references the way a browser reads
-/// attribute values, mirroring the compiler's HTML-attribute decoding.
+/// Decodes character references the way a browser reads attribute values,
+/// mirroring the compiler's HTML-attribute decoding: numeric references may
+/// omit the semicolon and use an uppercase `X`; named ones require it.
 function decodeAttributeEntities(token: string): string {
-  if (!/&(#\d+|#x[\da-fA-F]+|[A-Za-z][\w]*);/.test(token)) return token
+  if (!/&(#\d+|#[xX][\da-fA-F]+|[A-Za-z]\w*;)/.test(token)) return token
   decodeTarget ??= document.createElement('textarea')
   decodeTarget.innerHTML = token
   return decodeTarget.value
@@ -133,11 +134,7 @@ const highlightedSource = computed(() =>
 )
 const highlightedCss = computed(() => highlight(css.value, 'css'))
 
-/// Whether the markup is a full document rather than a fragment.
-/// Only the string-injection preview fallback needs this distinction.
-function isDocumentSource(source: string): boolean {
-  return /<!doctype\s+html/i.test(source) || /<html[\s>]/i.test(source)
-}
+
 
 function compile() {
   if (!compiler) return
@@ -183,7 +180,7 @@ function compile() {
     css.value = result.css
     if (mode.value === 'html') {
       const source = htmlInput.value
-      void buildPreviewHtml(source, result.css, isDocumentSource(source)).then(preview => {
+      void buildPreviewHtml(source, result.css).then(preview => {
         if (active && mode.value === 'html' && htmlInput.value === source) {
           previewDoc.value = preview
         }

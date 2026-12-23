@@ -8,7 +8,7 @@ import type { DomDocument, DomElement, DomNode } from 'domq-wasm'
  * declarative shadow template, and the tree is serialized back to HTML.
  * Parsing the tree (instead of regexes over the source) keeps shadow
  * templates and malformed markup intact. If the WASM module cannot load,
- * falls back to plain string injection over the verbatim source.
+ * falls back to the same transform over a DOMParser document.
  */
 
 type DomqModule = typeof import('domq-wasm')
@@ -64,6 +64,12 @@ function injectStyles(
   }
 }
 
+/// Elements whose text children are raw text: entities are not parsed in
+/// the source, so they must not be escaped on serialization either.
+const RAW_TEXT_ELEMENTS = new Set([
+  'script', 'style', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext',
+])
+
 const VOID_ELEMENTS = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link',
   'meta', 'source', 'track', 'wbr',
@@ -86,32 +92,43 @@ function serializeNode(node: DomNode | DomDocument): string {
     .map(([name, value]) => ` ${name}="${escapeAttribute(value)}"`)
     .join('')
   if (VOID_ELEMENTS.has(node.tag)) return `<${node.tag}${attrs}>`
-  const rawText = node.tag === 'style' || node.tag === 'script'
-  const inner = node.children
+  const rawText = RAW_TEXT_ELEMENTS.has(node.tag)
+  const first = node.children[0]
+  // The HTML parser drops a newline right after <pre>, <textarea> and
+  // <listing>; doubling a leading one keeps the source's first blank line.
+  const lead =
+    (node.tag === 'pre' || node.tag === 'textarea' || node.tag === 'listing')
+    && first?.type === 'text' && first.value.startsWith('\n') ? '\n' : ''
+  const inner = lead + node.children
     .map(child => (rawText && child.type === 'text' ? child.value : serializeNode(child)))
     .join('')
   return `<${node.tag}${attrs}>${inner}</${node.tag}>`
 }
 
-/// String-injection fallback used when the WASM parser is unavailable.
-function fallbackPreview(source: string, css: string, isDocument: boolean): string {
-  const style = `<style>${css}</style>`
-  const withShadowStyles = source.replace(/<template\b[^>]*>/gi, tag =>
-    /shadowrootmode/i.test(tag) ? tag + style : tag,
-  )
-  if (isDocument) {
-    const withHead = withShadowStyles.replace(/<head\b[^>]*>/i, tag => tag + style)
-    if (withHead !== withShadowStyles) return withHead
-    const withDoctype = withShadowStyles.replace(/^(\s*<!doctype[^>]*>)/i, `$1${style}`)
-    return withDoctype !== withShadowStyles ? withDoctype : style + withShadowStyles
+/// Structured DOM fallback used when the WASM parser is unavailable.
+/// DOMParser handles quoted attributes and template contents correctly,
+/// unlike string injection over the source.
+function fallbackPreview(source: string, css: string): string {
+  try {
+    const doc = new DOMParser().parseFromString(source, 'text/html')
+    const makeStyle = () => {
+      const element = doc.createElement('style')
+      element.textContent = css
+      return element
+    }
+    doc.querySelectorAll('template[shadowrootmode]').forEach(template => {
+      template.content.prepend(makeStyle())
+    })
+    ;(doc.head ?? doc.documentElement).prepend(makeStyle())
+    return `<!doctype html>\n${doc.documentElement.outerHTML}`
+  } catch {
+    return ''
   }
-  return `<!doctype html><html><head><meta charset="utf-8">${style}</head><body>${withShadowStyles}</body></html>`
 }
 
 export async function buildPreviewHtml(
   source: string,
   generatedCss: string,
-  isDocument: boolean,
 ): Promise<string> {
   if (!generatedCss) return ''
   try {
@@ -133,6 +150,6 @@ export async function buildPreviewHtml(
     }
     return serializeNode(tree)
   } catch {
-    return fallbackPreview(source, generatedCss, isDocument)
+    return fallbackPreview(source, generatedCss)
   }
 }
