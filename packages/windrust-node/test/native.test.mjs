@@ -26,6 +26,24 @@ test("native adapter uses SWC extraction for TSX", () => {
   assert.equal(result.diagnostics.length, 0);
 });
 
+test("native adapter compiles declarative shadow template utilities", () => {
+  const compiler = createCompiler({ native: NativeCompiler });
+  const html = `<!doctype html>
+<html><head><style>.legacy-global{margin:0}.legacy-fake::after{content:"<div class=\\"m-99\\">"}</style></head>
+<body class="bg-slate-50"><main class="p-4"><template shadowrootmode="open"><section class="flex gap-4 rounded-xl bg-indigo-600 p-4 text-white"><span class="text-slate-200">Scoped</span></section></template></main></body></html>`;
+
+  compiler.updateSource("src/shadow.html", html, "src/shadow.html");
+  const result = compiler.build();
+
+  assert.match(result.css, /\.bg-indigo-600\{background-color:#4f46e5;\}/);
+  assert.match(result.css, /\.text-slate-200\{color:#e2e8f0;\}/);
+  assert.match(result.css, /\.rounded-xl\{border-radius:0\.75rem;\}/);
+  assert.match(result.css, /\.bg-slate-50\{background-color:#f8fafc;\}/);
+  assert.doesNotMatch(result.css, /legacy/);
+  assert.doesNotMatch(result.css, /m-99/);
+  assert.equal(result.diagnostics.length, 0);
+});
+
 test("native adapter transforms authored @apply CSS", () => {
   const compiler = createCompiler({ native: NativeCompiler });
   const result = compiler.transformStylesheet(

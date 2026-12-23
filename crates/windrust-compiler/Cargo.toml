@@ -20,5 +20,9 @@ windrust-theme = { version = "0.2.0", path = "../windrust-theme" }
 windrust-utilities = { version = "0.2.0", path = "../windrust-utilities" }
 windrust-variants = { version = "0.2.0", path = "../windrust-variants" }
 
+[dev-dependencies]
+windrust-extractor = { version = "0.2.0", path = "../windrust-extractor" }
+windrust-scanner = { version = "0.2.0", path = "../windrust-scanner" }
+
 [lints]
 workspace = true

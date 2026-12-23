@@ -1,0 +1,18 @@
+<!doctype html>
+<html>
+  <head>
+    <style>
+      .legacy-global { margin: 0; }
+      .legacy-global .legacy-fake::after { content: "<div class=\"m-99\">"; }
+    </style>
+  </head>
+  <body class="bg-slate-50">
+    <main class="p-4">
+      <template shadowrootmode="open">
+        <section class="flex gap-4 rounded-xl bg-indigo-600 p-4 text-white">
+          <span class="text-slate-200">Scoped dashboard</span>
+        </section>
+      </template>
+    </main>
+  </body>
+</html>
