@@ -116,9 +116,17 @@ function fallbackPreview(source: string, css: string): string {
       element.textContent = css
       return element
     }
-    doc.querySelectorAll('template[shadowrootmode]').forEach(template => {
-      template.content.prepend(makeStyle())
-    })
+    // querySelectorAll does not descend into a template's separate content
+    // fragment, so nested shadow templates need an explicit recursive walk.
+    const injectShadowStyles = (root: ParentNode): void => {
+      root.querySelectorAll('template').forEach(template => {
+        if (template.hasAttribute('shadowrootmode')) {
+          template.content.prepend(makeStyle())
+        }
+        injectShadowStyles(template.content)
+      })
+    }
+    injectShadowStyles(doc)
     ;(doc.head ?? doc.documentElement).prepend(makeStyle())
     return `<!doctype html>\n${doc.documentElement.outerHTML}`
   } catch {
