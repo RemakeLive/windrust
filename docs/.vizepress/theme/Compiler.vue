@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import CodeEditor from './CodeEditor.vue'
 import EditorModal from './EditorModal.vue'
+import { buildPreviewHtml } from './htmlPreview'
 import type { WasmCompiler } from '@windrust/wasm'
 // @ts-ignore prismjs ships without TypeScript types
 import Prism from 'prismjs'
@@ -152,24 +153,6 @@ function parseMarkup(source: string): readonly string[] {
   return tokens
 }
 
-/// Builds the sandboxed preview document from the current markup verbatim,
-/// injecting the generated stylesheet into `<head>` and into every
-/// declarative shadow template. Scripts stay inert under `sandbox=""`.
-function buildPreview(generatedCss: string): string {
-  if (!generatedCss) return ''
-  const style = `<style>${generatedCss}</style>`
-  const withShadowStyles = htmlInput.value.replace(/<template\b[^>]*>/gi, tag =>
-    /shadowrootmode/i.test(tag) ? tag + style : tag
-  )
-  if (parsedIsDocument) {
-    const withHead = withShadowStyles.replace(/<head\b[^>]*>/i, tag => tag + style)
-    if (withHead !== withShadowStyles) return withHead
-    const withDoctype = withShadowStyles.replace(/^(\s*<!doctype[^>]*>)/i, `$1${style}`)
-    return withDoctype !== withShadowStyles ? withDoctype : style + withShadowStyles
-  }
-  return `<!doctype html><html><head><meta charset="utf-8">${style}</head><body>${withShadowStyles}</body></html>`
-}
-
 function compile() {
   if (!compiler) return
   pending.value = false
@@ -207,7 +190,14 @@ function compile() {
     compiler.updateSourceWithCandidates('playground', tokens.join(' '), null, candidates)
     const result = compiler.build()
     css.value = result.css
-    if (mode.value === 'html') previewDoc.value = buildPreview(result.css)
+    if (mode.value === 'html') {
+      const source = htmlInput.value
+      void buildPreviewHtml(source, result.css, parsedIsDocument).then(preview => {
+        if (active && mode.value === 'html' && htmlInput.value === source) {
+          previewDoc.value = preview
+        }
+      })
+    }
     const count = result.stats.rulesGenerated
     status.value = tokens.length
       ? count + (count === 1 ? ' rule' : ' rules')
