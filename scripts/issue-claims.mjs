@@ -210,7 +210,7 @@ async function canManageIssues(github, repo, user) {
       ...repo,
       username: user.login,
     });
-    return ['admin', 'maintain', 'write', 'triage'].includes(data.permission);
+    return ['admin', 'maintain', 'write'].includes(data.permission) || data.role_name === 'triage';
   } catch (error) {
     if (error.status === 403 || error.status === 404) return false;
     throw error;
@@ -228,7 +228,12 @@ async function unclaimIssue(github, repo, issueNumber, user) {
 
   if (!assigned && !mine && !manager) return 'not-claimed';
 
-  const assignees = assigned ? [user.login] : issue.assignees.map((person) => person.login);
+  let assignees = [];
+  if (assigned) {
+    assignees = [user.login];
+  } else if (manager) {
+    assignees = issue.assignees.map((person) => person.login);
+  }
   if (assignees.length > 0) {
     try {
       await github.rest.issues.removeAssignees({
