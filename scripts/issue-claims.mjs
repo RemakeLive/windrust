@@ -39,6 +39,7 @@ async function findReservation(github, repo, issueNumber) {
 }
 
 async function deleteReservation(github, repo, reservation) {
+  if (!reservation) return;
   try {
     await github.rest.issues.deleteComment({
       ...repo,
@@ -203,6 +204,19 @@ async function claimIssue(github, repo, issueNumber, user, options = {}) {
   return 'claimed';
 }
 
+async function canManageIssues(github, repo, user) {
+  try {
+    const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+      ...repo,
+      username: user.login,
+    });
+    return ['admin', 'maintain', 'write', 'triage'].includes(data.permission);
+  } catch (error) {
+    if (error.status === 403 || error.status === 404) return false;
+    throw error;
+  }
+}
+
 async function unclaimIssue(github, repo, issueNumber, user) {
   const issue = await getIssue(github, repo, issueNumber);
   if (issue.pull_request) return 'unavailable';
@@ -210,21 +224,23 @@ async function unclaimIssue(github, repo, issueNumber, user) {
   const reservation = await findReservation(github, repo, issueNumber);
   const assigned = issue.assignees.some((person) => person.id === user.id);
   const mine = reservation?.owner === user.id;
+  const manager = !assigned && !mine && await canManageIssues(github, repo, user);
 
-  if (!assigned && !mine) return 'not-claimed';
+  if (!assigned && !mine && !manager) return 'not-claimed';
 
-  if (assigned) {
+  const assignees = assigned ? [user.login] : issue.assignees.map((person) => person.login);
+  if (assignees.length > 0) {
     try {
       await github.rest.issues.removeAssignees({
         ...repo,
         issue_number: issueNumber,
-        assignees: [user.login],
+        assignees,
       });
     } catch (error) {
       if (error.status !== 422) throw error;
     }
   }
-  if (mine) await deleteReservation(github, repo, reservation);
+  if (mine || (manager && reservation)) await deleteReservation(github, repo, reservation);
 
   const updated = await getIssue(github, repo, issueNumber);
   const remainingReservation = await findReservation(github, repo, issueNumber);
@@ -239,7 +255,7 @@ async function unclaimIssue(github, repo, issueNumber, user) {
 
 async function syncIssueState(github, repo, issueNumber) {
   const issue = await getIssue(github, repo, issueNumber);
-  if (issue.pull_request) return;
+  if (issue.pull_request) return { open: false, claimed: false };
 
   const reservation = await findReservation(github, repo, issueNumber);
   if (issue.assignees.length > 0 && reservation) {
@@ -248,12 +264,9 @@ async function syncIssueState(github, repo, issueNumber) {
 
   const updated = await getIssue(github, repo, issueNumber);
   const remainingReservation = await findReservation(github, repo, issueNumber);
-  await syncClaimLabels(
-    github,
-    repo,
-    issueNumber,
-    updated.assignees.length > 0 || Boolean(remainingReservation),
-  );
+  const claimed = updated.assignees.length > 0 || Boolean(remainingReservation);
+  await syncClaimLabels(github, repo, issueNumber, claimed);
+  return { open: updated.state === 'open', claimed };
 }
 
 async function* closingIssues(github, repo, pullNumber) {
@@ -330,8 +343,8 @@ export async function handleClaims(payload, github) {
   }
 
   if (issue && !issue.pull_request) {
-    await syncIssueState(github, repo, issue.number);
-    if (action === 'assigned' && issue.state === 'open') {
+    const current = await syncIssueState(github, repo, issue.number);
+    if (action === 'assigned' && current.open && current.claimed) {
       return { scaffoldIssue: issue.number };
     }
   }
