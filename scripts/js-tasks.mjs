@@ -56,6 +56,7 @@ const tasks = {
   },
   test() {
     runCommand(nodeExecutable(), ["--test", "scripts/exec.test.mjs"], { cwd: repositoryRoot });
+    runCommand(nodeExecutable(), ["--test", "scripts/issue-claims.test.mjs"], { cwd: repositoryRoot });
     runCommand(nodeExecutable(), ["--test", "scripts/repo-consistency.test.mjs"], {
       cwd: repositoryRoot
     });

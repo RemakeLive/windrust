@@ -12,7 +12,7 @@
       "MANIFEST.json"
     ]
   },
-  "file_count": 362,
+  "file_count": 365,
   "files": [
     ".cargo/config.toml",
     ".gitattributes",
@@ -22,6 +22,7 @@
     ".github/actions/native-smoke/action.yml",
     ".github/workflows/ci.yml",
     ".github/workflows/docs.yml",
+    ".github/workflows/issue-claims.yml",
     ".github/workflows/macos-smoke.yml",
     ".github/workflows/pages.yml",
     ".gitignore",
@@ -362,6 +363,8 @@
     "rustfmt.toml",
     "scripts/check-benchmark-regression.mjs",
     "scripts/exec.test.mjs",
+    "scripts/issue-claims.mjs",
+    "scripts/issue-claims.test.mjs",
     "scripts/js-tasks.mjs",
     "scripts/lib/exec.mjs",
     "scripts/lib/npm.mjs",
