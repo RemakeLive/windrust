@@ -201,3 +201,56 @@ fn incremental_sources_match_clean_builds_and_use_replaced_configuration() {
     assert!(incremental.remove_source(&b));
     assert!(!incremental.build().css().contains(".p-8"));
 }
+
+#[test]
+fn native_palette_compiles_every_named_shade() {
+    let mut classes = Vec::new();
+    let mut expected = Vec::new();
+    for &(key, value) in windrust_theme::CLASSIC_COLOR_TOKENS {
+        for (utility, property) in [
+            ("bg", "background-color"),
+            ("text", "color"),
+            ("border", "border-color"),
+            ("fill", "fill"),
+            ("stroke", "stroke"),
+            ("caret", "caret-color"),
+        ] {
+            let class = format!("{utility}-{key}");
+            expected.push(format!(".{class}{{{property}:{value};}}"));
+            classes.push(class);
+        }
+    }
+    let mut compiler = Compiler::new(CompilerConfig::new());
+    compiler
+        .update_source(SourceInput::new(SourceId::new("palette"), classes.join(" ")))
+        .expect("colors are valid candidates");
+    let output = compiler.build();
+    assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+    for rule in expected {
+        assert!(output.css().contains(&rule), "missing rule: {rule}");
+    }
+}
+
+#[test]
+fn native_preset_covers_common_layout_tokens_and_responsive_colors() {
+    let mut compiler = Compiler::new(CompilerConfig::new());
+    compiler
+        .update_source(SourceInput::new(
+            SourceId::new("layout"),
+            "p-5 gap-7 rounded-3xl rounded-4xl lg:bg-zinc-950 hover:bg-pink-600",
+        ))
+        .expect("layout candidates are valid");
+    let output = compiler.build();
+    assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+    for rule in [
+        ".p-5{padding:calc(var(--spacing, 0.25rem) * 5);}",
+        ".gap-7{gap:calc(var(--spacing, 0.25rem) * 7);}",
+        ".rounded-3xl{border-radius:1.5rem;}",
+        ".rounded-4xl{border-radius:2rem;}",
+        "@media (min-width: 1024px)",
+        "background-color:#09090b;",
+        "background-color:#db2777;",
+    ] {
+        assert!(output.css().contains(rule), "missing {rule}: {}", output.css());
+    }
+}

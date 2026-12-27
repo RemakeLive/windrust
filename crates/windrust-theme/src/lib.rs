@@ -7,6 +7,9 @@ use std::{collections::BTreeMap, error::Error, fmt};
 
 use serde::Serialize;
 
+mod palette;
+pub use palette::CLASSIC_COLOR_TOKENS;
+
 /// Design tokens consumed by the initial utility compiler.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Theme {
@@ -368,74 +371,10 @@ impl ThemeBuilder {
         ] {
             builder = builder.spacing(key, value);
         }
-        for (key, value) in [
-            ("transparent", "transparent"),
-            ("black", "#000"),
-            ("white", "#fff"),
-            ("red-500", "#ef4444"),
-            ("red-50", "#fef2f2"),
-            ("red-600", "#dc2626"),
-            ("orange-500", "#f97316"),
-            ("amber-500", "#f59e0b"),
-            ("yellow-500", "#eab308"),
-            ("green-500", "#22c55e"),
-            ("emerald-50", "#ecfdf5"),
-            ("emerald-100", "#d1fae5"),
-            ("emerald-200", "#a7f3d0"),
-            ("emerald-300", "#6ee7b7"),
-            ("emerald-400", "#34d399"),
-            ("emerald-500", "#10b981"),
-            ("emerald-600", "#059669"),
-            ("emerald-700", "#047857"),
-            ("emerald-800", "#065f46"),
-            ("emerald-900", "#064e3b"),
-            ("emerald-950", "#022c22"),
-            ("teal-500", "#14b8a6"),
-            ("cyan-500", "#06b6d4"),
-            ("sky-500", "#0ea5e9"),
-            ("blue-500", "#3b82f6"),
-            ("indigo-50", "#eef2ff"),
-            ("indigo-100", "#e0e7ff"),
-            ("indigo-200", "#c7d2fe"),
-            ("indigo-300", "#a5b4fc"),
-            ("indigo-400", "#818cf8"),
-            ("indigo-500", "#6366f1"),
-            ("indigo-600", "#4f46e5"),
-            ("indigo-700", "#4338ca"),
-            ("indigo-800", "#3730a3"),
-            ("indigo-900", "#312e81"),
-            ("indigo-950", "#1e1b4b"),
-            ("violet-500", "#8b5cf6"),
-            ("purple-500", "#a855f7"),
-            ("fuchsia-500", "#d946ef"),
-            ("pink-500", "#ec4899"),
-            ("rose-500", "#f43f5e"),
-            ("gray-50", "#f9fafb"),
-            ("gray-100", "#f3f4f6"),
-            ("gray-200", "#e5e7eb"),
-            ("gray-300", "#d1d5db"),
-            ("gray-400", "#9ca3af"),
-            ("gray-500", "#6b7280"),
-            ("gray-600", "#4b5563"),
-            ("gray-700", "#374151"),
-            ("gray-800", "#1f2937"),
-            ("gray-900", "#111827"),
-            ("gray-950", "#030712"),
-            ("slate-50", "#f8fafc"),
-            ("slate-100", "#f1f5f9"),
-            ("slate-200", "#e2e8f0"),
-            ("slate-300", "#cbd5e1"),
-            ("slate-400", "#94a3b8"),
-            ("slate-500", "#64748b"),
-            ("slate-600", "#475569"),
-            ("slate-700", "#334155"),
-            ("slate-800", "#1e293b"),
-            ("slate-900", "#0f172a"),
-            ("slate-950", "#020617"),
-            ("brand-600", "oklch(55% 0.2 260)"),
-        ] {
+        for &(key, value) in CLASSIC_COLOR_TOKENS {
             builder = builder.color(key, value);
         }
+        builder = builder.color("brand-600", "oklch(55% 0.2 260)");
         for (key, value) in [("sm", "640px"), ("md", "768px"), ("lg", "1024px"), ("xl", "1280px")] {
             builder = builder.breakpoint(key, value);
         }
@@ -447,6 +386,8 @@ impl ThemeBuilder {
             ("lg", "0.5rem"),
             ("xl", "0.75rem"),
             ("2xl", "1rem"),
+            ("3xl", "1.5rem"),
+            ("4xl", "2rem"),
             ("full", "9999px"),
         ] {
             builder = builder.radius(key, value);
@@ -1091,14 +1032,23 @@ mod tests {
         assert_eq!(theme.breakpoint("md"), Some("768px"));
         assert_eq!(theme.radius("DEFAULT"), Some("0.25rem"));
 
-        // Full slate/indigo/emerald scales and the missing gray steps ship
-        // by default so everyday Tailwind markup needs no @theme extension.
-        for key in ["50", "100", "200", "300", "400", "500", "600", "700", "800", "900", "950"] {
-            assert!(theme.color(&format!("slate-{key}")).is_some(), "slate-{key}");
-            assert!(theme.color(&format!("indigo-{key}")).is_some(), "indigo-{key}");
-            assert!(theme.color(&format!("emerald-{key}")).is_some(), "emerald-{key}");
-            assert!(theme.color(&format!("gray-{key}")).is_some(), "gray-{key}");
+        for family in [
+            "slate", "gray", "zinc", "neutral", "stone", "red", "orange", "amber", "yellow",
+            "lime", "green", "emerald", "teal", "cyan", "sky", "blue", "indigo", "violet",
+            "purple", "fuchsia", "pink", "rose",
+        ] {
+            for shade in
+                ["50", "100", "200", "300", "400", "500", "600", "700", "800", "900", "950"]
+            {
+                let key = format!("{family}-{shade}");
+                assert!(theme.color(&key).is_some(), "{key}");
+            }
         }
+        assert_eq!(theme.color("inherit"), Some("inherit"));
+        assert_eq!(theme.color("current"), Some("currentColor"));
+        assert_eq!(theme.color("brand-600"), Some("oklch(55% 0.2 260)"));
+        assert_eq!(theme.radius("3xl"), Some("1.5rem"));
+        assert_eq!(theme.radius("4xl"), Some("2rem"));
         assert_eq!(theme.color("slate-50"), Some("#f8fafc"));
         assert_eq!(theme.color("indigo-600"), Some("#4f46e5"));
         assert_eq!(theme.color("emerald-800"), Some("#065f46"));

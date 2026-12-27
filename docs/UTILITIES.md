@@ -71,8 +71,9 @@ All three can appear on the same element.
 The `/50` modifier makes only the background color half opaque. Use `opacity-50` to fade the
 entire element, including its text and children.
 
-The native palette includes `blue-500` but only selected shades of each color. For a project
-color used in many places, add a token to a separate `windrust.css` configuration file.
+The native palette includes all 22 classic color families with shades 50–950, plus
+black, white, transparent, current and inherit. For a project color used in many
+places, add a token to a separate `windrust.css` configuration file.
 
 ```css
 @theme {
