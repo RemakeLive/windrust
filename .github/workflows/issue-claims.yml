@@ -1,6 +1,9 @@
 name: Issue claims
 
 on:
+  schedule:
+    - cron: '4,19,34,49 * * * *'
+  workflow_dispatch: # Preview only, no changes to issues
   issues:
     types: [opened, reopened, assigned, unassigned]
   issue_comment:
@@ -19,6 +22,9 @@ jobs:
   claim:
     name: Process issue claim
     if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
       github.event_name == 'issues' ||
       (github.event_name == 'issue_comment' &&
        github.event.issue.state == 'open' &&
@@ -39,23 +45,10 @@ jobs:
     outputs:
       scaffold-issue: ${{ steps.process.outputs.scaffold-issue }}
     steps:
-      - name: Checkout trusted claim script
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-          sparse-checkout: scripts/issue-claims.mjs
-          sparse-checkout-cone-mode: false
-
-      - name: Process claim
+      # See the pinned action's issue-claims/README.md for the 48-hour policy.
+      - name: Process claims
         id: process
-        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
-        with:
-          retries: 3
-          script: |
-            const { handleClaims } = await import('${{ github.workspace }}/scripts/issue-claims.mjs')
-            const result = await handleClaims(context.payload, github)
-            core.setOutput('scaffold-issue', result.scaffoldIssue ? String(result.scaffoldIssue) : '')
+        uses: RemakeLive/.github/issue-claims@688ab0fe5c61d6f328a11aaf55d60d92562a8ace
 
   scaffold:
     name: Prepare claimed issue branch
